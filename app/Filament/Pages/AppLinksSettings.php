@@ -69,6 +69,8 @@ class AppLinksSettings extends Page implements HasForms
             'app_section_headline_ar' => (string) Setting::get('app.section_headline_ar', 'حمّل تطبيق كيبيس'),
             'app_section_body_en' => (string) Setting::get('app.section_body_en', 'Order ahead, track rewards, and unlock offers only in the app.'),
             'app_section_body_ar' => (string) Setting::get('app.section_body_ar', 'اطلب مسبقًا، تابع نقاطك، واحصل على عروض حصرية للتطبيق فقط.'),
+            'app_min_build_ios' => (int) Setting::get('app.min_build_ios', 0),
+            'app_min_build_android' => (int) Setting::get('app.min_build_android', 0),
         ]);
     }
 
@@ -105,6 +107,18 @@ class AppLinksSettings extends Page implements HasForms
                         ->url()
                         ->placeholder('https://play.google.com/store/apps/details?id=com.raqmix.kippis')
                         ->helperText('Full https://play.google.com/... URL. Only used when the toggle above is on.'),
+                ])
+                ->columns(2),
+
+            Components\Section::make('Force update')
+                ->description('Customers on an older app build are blocked behind an "Update required" screen that opens the store URL above. Use the build number (the part after "+" in the app version, e.g. 21 for 1.0.7+21). Raise it only after the new build is live in that store. 0 = off.')
+                ->schema([
+                    Forms\Components\TextInput::make('app_min_build_ios')
+                        ->label('Minimum iOS build')
+                        ->numeric()->integer()->minValue(0)->default(0),
+                    Forms\Components\TextInput::make('app_min_build_android')
+                        ->label('Minimum Android build')
+                        ->numeric()->integer()->minValue(0)->default(0),
                 ])
                 ->columns(2),
 
@@ -159,6 +173,8 @@ class AppLinksSettings extends Page implements HasForms
             'app_section_headline_ar' => ['app.section_headline_ar', 'string', 'app'],
             'app_section_body_en' => ['app.section_body_en', 'string', 'app'],
             'app_section_body_ar' => ['app.section_body_ar', 'string', 'app'],
+            'app_min_build_ios' => ['app.min_build_ios', 'integer', 'app'],
+            'app_min_build_android' => ['app.min_build_android', 'integer', 'app'],
         ];
 
         foreach ($map as $formKey => [$settingKey, $type, $group]) {
