@@ -68,7 +68,7 @@ class PushOrderToFoodics implements ShouldQueue
 
     private function pushUnderLock(FoodicsClient $client): void
     {
-        $order = Order::with(['store', 'customer'])->find($this->orderId);
+        $order = Order::with(['store', 'customer', 'paymentMethod'])->find($this->orderId);
 
         if (! $order) {
             Log::warning('FOODICS_PUSH_SKIPPED_MISSING_ORDER', ['order_id' => $this->orderId]);
@@ -236,9 +236,10 @@ class PushOrderToFoodics implements ShouldQueue
         $payload = [
             'branch_id' => $branchId,
             'type' => 2, // 2 = Takeaway in Foodics v5 order type enum (1=DineIn,2=Takeaway,3=Delivery,4=DriveThru)
-            'customer_notes' => $order->pickup_code
+            'customer_notes' => ($order->pickup_code
                 ? 'Pickup #' . $order->pickup_code
-                : 'Kippis #' . $order->id,
+                : 'Kippis #' . $order->id)
+                . ' | Payment: ' . self::paymentLabel($order),
             'products' => $products,
             // Pre-discount, to match the product lines above: each line
             // carries its full undiscounted unit_price, and `discount_amount`
@@ -278,6 +279,11 @@ class PushOrderToFoodics implements ShouldQueue
             ]);
         }
 
+        $payments = self::foodicsPayments($order);
+        if ($payments !== []) {
+            $payload['payments'] = $payments;
+        }
+
         if ($order->customer) {
             if ($order->customer->foodics_customer_id) {
                 $payload['customer_id'] = $order->customer->foodics_customer_id;
@@ -292,6 +298,65 @@ class PushOrderToFoodics implements ShouldQueue
         }
 
         return $payload;
+    }
+
+    /**
+     * How the customer paid, as staff should read it on the POS receipt.
+     * Cash orders are not paid yet — the counter collects on pickup.
+     */
+    public static function paymentLabel(Order $order): string
+    {
+        $code = (string) ($order->paymentMethod?->code ?? $order->payment_method ?? '');
+
+        return match ($code) {
+            'cash'      => 'CASH - collect at counter',
+            'card'      => 'PAID ONLINE - Card (Visa/Mastercard)',
+            'apple_pay' => 'PAID ONLINE - Apple Pay',
+            ''          => 'Unknown',
+            default     => 'PAID ONLINE - ' . ($order->paymentMethod?->name ?? $code),
+        };
+    }
+
+    /**
+     * Register the app payment on the Foodics order so the POS shows the
+     * tender type (Card / Apple Pay) and the amount as paid. Only for
+     * online payments — a cash order is unpaid until the counter takes the
+     * money. Needs the matching Foodics payment method id in the payment
+     * method's configuration (Dashboard -> Payment Methods) and
+     * FOODICS_SEND_PAYMENTS=true; otherwise nothing is sent and the order
+     * still carries the payment label in customer_notes.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public static function foodicsPayments(Order $order): array
+    {
+        if (! config('foodics.send_payments', false)) {
+            return [];
+        }
+
+        $method = $order->paymentMethod;
+        $code = (string) ($method?->code ?? $order->payment_method ?? '');
+        $amount = round((float) $order->total, 2);
+
+        if ($code === '' || $code === 'cash' || $amount <= 0) {
+            return [];
+        }
+
+        $foodicsMethodId = trim((string) ($method?->configuration['foodics_payment_method_id'] ?? ''));
+        if ($foodicsMethodId === '') {
+            Log::warning('FOODICS_PUSH_NO_PAYMENT_METHOD_MAPPING', [
+                'order_id' => $order->id,
+                'payment_method' => $code,
+            ]);
+            return [];
+        }
+
+        return [[
+            'payment_method_id' => $foodicsMethodId,
+            'amount' => $amount,
+            'tendered' => $amount,
+            'tips' => 0,
+        ]];
     }
 
     /**
