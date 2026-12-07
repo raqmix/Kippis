@@ -71,7 +71,8 @@ class PaymentMethodResource extends Resource
                         Forms\Components\Toggle::make('is_active')
                             ->default(true),
                         Forms\Components\KeyValue::make('configuration')
-                            ->label(__('system.configuration')),
+                            ->label(__('system.configuration'))
+                            ->helperText('To show this payment on the Foodics POS, add key foodics_payment_method_id with the payment method id from Foodics Console (Card and Apple Pay only; cash is collected at the counter).'),
                     ]),
             ]);
     }

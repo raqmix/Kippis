@@ -34,6 +34,11 @@ return [
 
     'timeout' => env('FOODICS_TIMEOUT', 30),
 
+    // Attach the app's online payment (Card / Apple Pay) to the Foodics
+    // order as a `payments` entry. Off until the Foodics payment method ids
+    // are set on each payment method and one test order has been checked.
+    'send_payments' => (bool) env('FOODICS_SEND_PAYMENTS', false),
+
     // Total time budget (seconds) for the synchronous Foodics push inside
     // kiosk checkout. The kiosk gives up on the request after 30s, so this
     // stays well below that; anything slower falls back to the queued push.

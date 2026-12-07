@@ -82,6 +82,13 @@ class FoodicsStatusMapper
             return true;
         }
 
+        // When we send the app payment with the order, Foodics carries
+        // payments / is_paid from the moment it's created, so those no
+        // longer mean "closed" — only closed_at does.
+        if (config('foodics.send_payments', false)) {
+            return false;
+        }
+
         if (! empty($order['is_paid'])) {
             return true;
         }
