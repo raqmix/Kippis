@@ -24,7 +24,8 @@ Schedule::command('drops:lifecycle')->everyMinute()->withoutOverlapping();
 // next tick can start a fresh one. Effect: any dispatched job (Foodics
 // order push, wallet pushes) gets picked up in ~1s instead of the
 // prior ~60s ceiling. withoutOverlapping(2) prevents any per-tick race.
-Schedule::command('queue:work --tries=3 --max-time=55 --sleep=1')
+// --queue=foodics,default: order pushes to Foodics always go first.
+Schedule::command('queue:work --queue=foodics,default --tries=3 --max-time=55 --sleep=1')
     ->everyMinute()
     ->withoutOverlapping(2)
     ->runInBackground();

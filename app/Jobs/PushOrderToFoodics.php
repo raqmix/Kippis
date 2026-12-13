@@ -37,12 +37,20 @@ class PushOrderToFoodics implements ShouldQueue
 
     public function __construct(public int $orderId)
     {
+        // Own queue, drained before everything else by the scheduled worker
+        // (routes/console.php). On the shared default queue a branch order
+        // waited behind notifications, wallet pushes and analytics jobs.
+        $this->onQueue('foodics');
     }
 
-    /** Exponential-ish backoff in seconds. */
+    /**
+     * Backoff in seconds. A customer is standing at the counter: the first
+     * retries must be quick, or one transient Foodics blip delays the order
+     * by ~15 minutes (the old 30/60/180/600 ladder).
+     */
     public function backoff(): array
     {
-        return [30, 60, 180, 600, 1800];
+        return [10, 20, 45, 120, 300];
     }
 
     public function handle(FoodicsClient $client): void
