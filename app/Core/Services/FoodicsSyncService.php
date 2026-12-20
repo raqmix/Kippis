@@ -349,7 +349,7 @@ class FoodicsSyncService
                     // is_in_stock, price) — needed only for a per-store sync
                     // so we can tell whether this branch switched the item off.
                     'include' => $attachTo
-                        ? ['category', 'modifiers', 'modifiers.options', 'branches']
+                        ? ['category', 'modifiers', 'modifiers.options', 'branches', 'groups']
                         : ['category', 'modifiers', 'modifiers.options'],
                     'filters' => $filters,
                 ]), $mode);
@@ -501,7 +501,8 @@ class FoodicsSyncService
                         if ($attachTo) {
                             $savedProduct->stores()->syncWithoutDetaching([
                                 $attachTo->id => [
-                                    'is_available' => self::isAvailableAtBranch($productItem, $attachTo->foodics_branch_id),
+                                    'is_available' => self::isAvailableAtBranch($productItem, $attachTo->foodics_branch_id)
+                                        && self::isActiveInGroup($productItem, $attachTo->foodics_menu_group_id),
                                 ],
                             ]);
                         }
@@ -565,6 +566,34 @@ class FoodicsSyncService
                 return false;
             }
             return true;
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether the product is switched on inside the store's Foodics menu
+     * group. Reads the per-group pivot from `include=groups`. Staff turn an
+     * item off for one branch's app from the menu group's "Is active"
+     * toggle; the product itself and its branch entry stay active, so
+     * without this check the item stayed orderable in the app and the
+     * branch had to decline the order and refund it. No entry for the group
+     * (or no group on the store) means no override, so the product stays
+     * available.
+     */
+    public static function isActiveInGroup(array $productItem, ?string $foodicsGroupId): bool
+    {
+        if (! $foodicsGroupId || ! isset($productItem['groups']) || ! is_array($productItem['groups'])) {
+            return true;
+        }
+
+        foreach ($productItem['groups'] as $group) {
+            if ((string) ($group['id'] ?? '') !== (string) $foodicsGroupId) {
+                continue;
+            }
+            $pivot = is_array($group['pivot'] ?? null) ? $group['pivot'] : [];
+
+            return ! in_array($pivot['is_active'] ?? true, [false, 0, '0'], true);
         }
 
         return true;
