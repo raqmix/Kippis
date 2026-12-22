@@ -7,9 +7,14 @@ namespace App\Integrations\Foodics\Support;
  * (string enum on `orders.status`). Centralised so the webhook and the poll
  * fallback emit the same updates.
  *
- * Foodics v5 status values (per documented enum):
- *   1 = pending, 2 = approved, 3 = on_hold, 4 = preparing,
- *   5 = ready,   6 = completed, 7 = cancelled
+ * Foodics v5 status values. 2, 3 and 4 are confirmed against live orders
+ * (Dec 2026): 2 = active, 3 = declined (no accepted_at), 4 = closed on the
+ * POS. The others follow our original reading of the docs:
+ *   1 = pending, 5 = ready, 6 = completed, 7 = cancelled
+ *
+ * 3 was read as "on hold" and mapped to received. A declined order also
+ * carries closed_at, so it was then resolved as completed: the customer
+ * saw a refused order as done (order 331, Smash, 2026-12-20).
  *
  * Kippis order status enum: received | mixing | ready | completed | cancelled
  * (pending_payment is internal to the Kippis cash flow; never assigned from
@@ -26,7 +31,8 @@ class FoodicsStatusMapper
         $code = (int) $foodicsStatus;
 
         return match ($code) {
-            1, 2, 3 => 'received',
+            1, 2    => 'received',
+            3       => 'cancelled', // declined by the branch
             4       => 'mixing',
             5       => 'ready',
             6       => 'completed',

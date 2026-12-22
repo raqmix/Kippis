@@ -60,6 +60,33 @@ class FoodicsSettledOrderTest extends TestCase
         $this->assertSame('cancelled', FoodicsStatusMapper::fromFoodicsOrder($order));
     }
 
+    public function test_order_declined_by_the_branch_is_cancelled_not_completed(): void
+    {
+        // Order 331 as Foodics returned it: declined at the Smash POS. It
+        // carries closed_at but was never accepted. It used to map to
+        // 'completed', so the customer saw a refused order as done.
+        $order = [
+            'status' => 3,
+            'closed_at' => '2026-12-20 09:43:59',
+            'accepted_at' => null,
+        ];
+
+        $this->assertSame('cancelled', FoodicsStatusMapper::fromFoodics($order['status']));
+        $this->assertSame('cancelled', FoodicsStatusMapper::fromFoodicsOrder($order));
+    }
+
+    public function test_closed_order_is_completed(): void
+    {
+        // Every delivered order checked on production: status 4 + closed_at.
+        $order = [
+            'status' => 4,
+            'closed_at' => '2026-12-22 13:01:26',
+            'accepted_at' => '2026-12-22 13:00:58',
+        ];
+
+        $this->assertSame('completed', FoodicsStatusMapper::fromFoodicsOrder($order));
+    }
+
     public function test_settlement_is_recognised_from_any_of_the_three_signals(): void
     {
         $this->assertTrue(FoodicsStatusMapper::isSettled(['closed_at' => '2026-07-14 13:56:12']));
