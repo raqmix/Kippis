@@ -46,7 +46,13 @@ Schedule::command('loyalty:expire-points')
 // orders one-by-one every 5 minutes (up to 1,200 requests/hour against a
 // 90/minute limit); a smaller batch on a longer cadence covers the same
 // gap for a fraction of the budget.
-Schedule::command('foodics:sync-order-status')->everyTenMinutes()->withoutOverlapping();
+// Every two minutes: no Foodics webhook has ever reached production (zero
+// FOODICS_WEBHOOK log lines as of 2026-12-22), so this poll is in practice
+// the only path. At ten minutes a closed order sat on "Received" in the
+// customer's app for up to ten minutes (order 339). The poll only reads
+// non-terminal orders, usually a handful, so the extra calls are small
+// against the 90/minute budget.
+Schedule::command('foodics:sync-order-status')->everyTwoMinutes()->withoutOverlapping();
 
 // Scheduled push reminders — every 5 minutes, scan the scheduled_pushes
 // table and fire any row whose day-of-week + time-of-day window contains
