@@ -89,6 +89,12 @@ class FoodicsSettledOrderTest extends TestCase
 
     public function test_settlement_is_recognised_from_any_of_the_three_signals(): void
     {
+        // is_paid / payments only mean "closed" when we do NOT send the app
+        // payment with the order. Pin that mode so the test does not depend
+        // on the server's FOODICS_SEND_PAYMENTS (true on production). The
+        // send-payments mode is covered in FoodicsPaymentMethodTest.
+        config(['foodics.send_payments' => false]);
+
         $this->assertTrue(FoodicsStatusMapper::isSettled(['closed_at' => '2026-07-14 13:56:12']));
         $this->assertTrue(FoodicsStatusMapper::isSettled(['is_paid' => true]));
         $this->assertTrue(FoodicsStatusMapper::isSettled(['payments' => [['amount' => 165]]]));
