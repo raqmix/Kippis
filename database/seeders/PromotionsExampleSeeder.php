@@ -80,7 +80,7 @@ class PromotionsExampleSeeder extends Seeder
                 ],
                 'description_json' => [
                     'en' => 'New to Kippis at Park St? Take 30% off your first order automatically.',
-                    'ar' => 'جديد على كيبيس في بارك ستريت؟ احصل على خصم ٣٠٪ تلقائياً على أول طلب.',
+                    'ar' => 'جديد على كيبيز في بارك ستريت؟ احصل على خصم ٣٠٪ تلقائياً على أول طلب.',
                 ],
                 'discount_type' => PromoCode::TYPE_PERCENTAGE,
                 'discount_value' => 30,
