@@ -157,11 +157,12 @@ class OrderController extends Controller
         // different branch, must not reach the counter.
         $unavailableResponse = $this->guardItemsAvailableAtStore(
             $cart->items
-                ->filter(fn ($item) => ($item->item_type ?? 'product') === 'product' && $item->product_id)
-                ->map(fn ($item) => [
-                    'product_id' => (int) $item->product_id,
-                    'name' => $item->name ?? $item->product?->getName(app()->getLocale()),
-                ])
+                ->map(fn ($item) => $this->availabilityLine(
+                    $item->item_type,
+                    $item->product_id,
+                    $item->configuration,
+                    $item->name ?? $item->product?->getName(app()->getLocale())
+                ))
                 ->values(),
             $checkoutStoreId
         );
