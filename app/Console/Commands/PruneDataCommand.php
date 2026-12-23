@@ -70,7 +70,7 @@ class PruneDataCommand extends Command
                 $snapshot = $order->items_snapshot;
                 if (is_array($snapshot)) {
                     array_walk_recursive($snapshot, function (&$value, $key): void {
-                        if (in_array($key, ['customer_note', 'customer_name', 'phone', 'email'], true)) {
+                        if (in_array($key, ['note', 'customer_note', 'customer_name', 'phone', 'email'], true)) {
                             $value = null;
                         }
                     });
