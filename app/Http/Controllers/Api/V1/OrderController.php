@@ -13,6 +13,7 @@ use App\Http\Resources\Api\V1\OrderResource;
 use App\Services\CartService;
 use App\Services\MastercardPaymentService;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -327,8 +328,31 @@ class OrderController extends Controller
      */
     public function handle3dsReturn(Request $request, string $ref): \Symfony\Component\HttpFoundation\Response
     {
+        // The browser can post the same return twice (double submit, reload).
+        // One at a time: the second waits, then lands on the first one's
+        // order. The lock outlives the gateway's 30s timeout.
+        try {
+            return Cache::lock('mpgs_3ds_return_' . $ref, 120)
+                ->block(45, fn () => $this->complete3dsReturn($request, $ref));
+        } catch (LockTimeoutException) {
+            Log::error('3DS_RETURN_LOCK_TIMEOUT', ['gateway_order_id' => $ref]);
+            $frontendUrl = rtrim(config('mastercard.frontend_url', 'http://localhost:3000'), '/');
+            $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=order_failed', ENT_QUOTES, 'UTF-8');
+            return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
+        }
+    }
+
+    private function complete3dsReturn(Request $request, string $ref): \Symfony\Component\HttpFoundation\Response
+    {
         $frontendUrl = rtrim(config('mastercard.frontend_url', 'http://localhost:3000'), '/');
-        $pending     = Cache::get('mpgs_pending_' . $ref);
+
+        // Already completed by an earlier return: same order, no new charge.
+        if ($doneOrderId = Cache::get('mpgs_done_' . $ref)) {
+            $url = htmlspecialchars($frontendUrl . '/orders/' . $doneOrderId . '?success=true', ENT_QUOTES, 'UTF-8');
+            return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
+        }
+
+        $pending = Cache::get('mpgs_pending_' . $ref);
 
         if (!$pending) {
             $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=session_expired', ENT_QUOTES, 'UTF-8');
@@ -411,6 +435,7 @@ class OrderController extends Controller
             $pending['store_id'],
             $pending['gateway_order_id']
         );
+        Cache::put('mpgs_done_' . $ref, $order->id, now()->addMinutes(30));
 
         $this->cartRepository->abandon($cart);
         Cache::forget('mpgs_pending_' . $ref);
