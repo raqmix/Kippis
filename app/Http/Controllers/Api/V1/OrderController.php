@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Core\Enums\OrderStatus;
 use App\Core\Models\PaymentMethod;
+use App\Core\Models\Store;
 use App\Core\Repositories\CartRepository;
 use App\Core\Repositories\OrderRepository;
 use App\Http\Controllers\Controller;
@@ -136,7 +137,10 @@ class OrderController extends Controller
         // cart screen already disables the button, but this is the source
         // of truth in case the branch hours changed between the time the
         // user opened the cart and the time they tapped Pay.
-        $store = $cart->store;
+        // The order goes to the requested branch, which may differ from the
+        // one the cart was started at, so that is the branch to check.
+        $checkoutStoreId = (int) ($request->input('store_id') ?? $cart->store_id);
+        $store = Store::find($checkoutStoreId);
         if ($store && ! $store->isOpenNow()) {
             return apiError(
                 'BRANCH_CLOSED',
@@ -150,7 +154,6 @@ class OrderController extends Controller
         // by the catalog sync) or that aren't on its menu at all. The app
         // hides them, but a cart built before the switch-off, or against a
         // different branch, must not reach the counter.
-        $checkoutStoreId = (int) ($request->input('store_id') ?? $cart->store_id);
         $unavailableResponse = $this->guardItemsAvailableAtStore(
             $cart->items
                 ->filter(fn ($item) => ($item->item_type ?? 'product') === 'product' && $item->product_id)
