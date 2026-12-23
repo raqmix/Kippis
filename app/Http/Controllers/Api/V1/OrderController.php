@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Core\Enums\OrderStatus;
+use App\Core\Models\FoodicsModifierOption;
 use App\Core\Models\PaymentMethod;
 use App\Core\Models\Store;
 use App\Core\Repositories\CartRepository;
@@ -815,12 +816,21 @@ class OrderController extends Controller
                     $addons = array_filter($addons); // Remove nulls
                 }
 
+                // Paid extras picked from Foodics. Options switched off since
+                // the order are dropped, as they are not charged for either.
+                $foodicsOptionIds = array_map('intval', (array) ($item['configuration']['foodics_option_ids'] ?? []));
+                if ($foodicsOptionIds) {
+                    $activeIds = FoodicsModifierOption::whereIn('id', $foodicsOptionIds)->where('is_active', true)->pluck('id')->all();
+                    $foodicsOptionIds = array_values(array_intersect($foodicsOptionIds, $activeIds));
+                }
+
                 $this->cartService->addProductToCart(
                     $cart,
                     $product,
                     $item['quantity'],
                     $addons,
-                    $item['note'] ?? null
+                    $item['note'] ?? null,
+                    $foodicsOptionIds
                 );
                 $itemsAdded++;
             } elseif (in_array($itemType, ['mix', 'creator_mix'])) {
