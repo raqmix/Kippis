@@ -66,7 +66,7 @@ class AppLinksSettings extends Page implements HasForms
             'app_android_url' => (string) Setting::get('app.android_url', ''),
             'app_android_enabled' => (bool) Setting::get('app.android_enabled', false),
             'app_section_headline_en' => (string) Setting::get('app.section_headline_en', 'Get the Kippis app'),
-            'app_section_headline_ar' => (string) Setting::get('app.section_headline_ar', 'حمّل تطبيق كيبيس'),
+            'app_section_headline_ar' => (string) Setting::get('app.section_headline_ar', 'حمّل تطبيق كيبيز'),
             'app_section_body_en' => (string) Setting::get('app.section_body_en', 'Order ahead, track rewards, and unlock offers only in the app.'),
             'app_section_body_ar' => (string) Setting::get('app.section_body_ar', 'اطلب مسبقًا، تابع نقاطك، واحصل على عروض حصرية للتطبيق فقط.'),
             'app_min_build_ios' => (int) Setting::get('app.min_build_ios', 0),

@@ -30,7 +30,7 @@ class AppLinksController extends Controller
      *     "android": {"enabled": false, "url": null},
      *     "section": {
      *       "headline_en": "Get the Kippis app",
-     *       "headline_ar": "حمّل تطبيق كيبيس",
+     *       "headline_ar": "حمّل تطبيق كيبيز",
      *       "body_en": "Order ahead, ...",
      *       "body_ar": "..."
      *     }
@@ -58,7 +58,7 @@ class AppLinksController extends Controller
             ],
             'section' => [
                 'headline_en' => (string) Setting::get('app.section_headline_en', 'Get the Kippis app'),
-                'headline_ar' => (string) Setting::get('app.section_headline_ar', 'حمّل تطبيق كيبيس'),
+                'headline_ar' => (string) Setting::get('app.section_headline_ar', 'حمّل تطبيق كيبيز'),
                 'body_en' => (string) Setting::get('app.section_body_en', 'Order ahead, track rewards, and unlock offers only in the app.'),
                 'body_ar' => (string) Setting::get('app.section_body_ar', 'اطلب مسبقًا، تابع نقاطك، واحصل على عروض حصرية للتطبيق فقط.'),
             ],

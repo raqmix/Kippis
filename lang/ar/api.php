@@ -70,7 +70,7 @@ return [
     'order_not_found' => 'الطلب غير موجود.',
 
     // Secret menu
-    'app_only_product' => 'هذا المنتج متاح فقط في تطبيق كيبيس.',
+    'app_only_product' => 'هذا المنتج متاح فقط في تطبيق كيبيز.',
 
     // Rewards wallet
     'wallet_item_counter_only' => 'اعرض رمز QR الخاص بهذه الهدية عند الكاشير؛ لا يمكن استخدامها في سلة التطبيق.',
