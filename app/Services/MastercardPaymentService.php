@@ -265,6 +265,9 @@ class MastercardPaymentService
      *   MPGS treats the payment as 3DS-authenticated (liability shift +
      *   avoids scheme-side BLOCKs). Pass null for Apple Pay (device auth
      *   substitutes for 3DS).
+     *
+     * A failure also carries `outcome`: 'declined' (no money moved) or
+     * 'unknown' (it may have: check retrieveOrder() before trying again).
      */
     public function pay(
         string $gatewayOrderId,
@@ -335,6 +338,7 @@ class MastercardPaymentService
                             ?? $responseBody['error']['message']
                             ?? ($gatewayCode ? "Payment {$gatewayCode}" : 'payment_gateway_error'),
                 'status'  => $isHttpOk ? 402 : $statusCode,
+                'outcome' => $this->failureOutcome($statusCode, $responseBody),
             ];
         } catch (RequestException $e) {
             $statusCode   = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 502;
@@ -345,6 +349,7 @@ class MastercardPaymentService
                 'error'   => 'PAY_FAILED',
                 'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? $e->getMessage(),
                 'status'  => $statusCode,
+                'outcome' => $this->failureOutcome($e->hasResponse() ? $statusCode : null, $responseBody),
             ];
         }
     }
@@ -406,6 +411,7 @@ class MastercardPaymentService
                 'error'   => 'REFUND_FAILED',
                 'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
+                'outcome' => $this->failureOutcome($statusCode, $responseBody),
             ];
         } catch (RequestException $e) {
             $statusCode   = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 502;
@@ -416,7 +422,118 @@ class MastercardPaymentService
                 'error'   => 'REFUND_FAILED',
                 'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? $e->getMessage(),
                 'status'  => $statusCode,
+                'outcome' => $this->failureOutcome($e->hasResponse() ? $statusCode : null, $responseBody),
             ];
         }
+    }
+
+    /**
+     * RETRIEVE_ORDER: what the gateway knows about an order. Used when a PAY
+     * or REFUND answer was lost, so money is never taken or sent back twice.
+     *
+     * 'state' is one of:
+     *   paid      captured and not fully refunded
+     *   refunded  captured and fully refunded
+     *   not_paid  no capture and nothing pending
+     *   unknown   the gateway did not give a usable answer
+     *
+     * @return array{state: string, captured: float, refunded: float, status: string}
+     */
+    public function retrieveOrder(string $gatewayOrderId): array
+    {
+        $unknown = ['state' => 'unknown', 'captured' => 0.0, 'refunded' => 0.0, 'status' => ''];
+
+        [$merchantId, $apiUsername, $apiPassword] = $this->authHeaders();
+        if (! $apiUsername || ! $apiPassword) {
+            return $unknown;
+        }
+
+        $base    = rtrim(config('mastercard.gateway'), '/');
+        $version = config('mastercard.api_version');
+
+        try {
+            $response = $this->makeClient()->get(
+                "{$base}/api/rest/version/{$version}/merchant/{$merchantId}/order/{$gatewayOrderId}",
+                [
+                    'auth'        => [$apiUsername, $apiPassword],
+                    'headers'     => ['Accept' => 'application/json'],
+                    'http_errors' => false,
+                    'timeout'     => 15,
+                ]
+            );
+            $httpStatus = $response->getStatusCode();
+            $body       = json_decode($response->getBody()->getContents(), true);
+        } catch (\Throwable $e) {
+            Log::warning('Mastercard RETRIEVE_ORDER failed', ['gateway_order_id' => $gatewayOrderId, 'error' => $e->getMessage()]);
+            return $unknown;
+        }
+
+        if (! is_array($body)) {
+            return $unknown;
+        }
+
+        if ($httpStatus >= 400) {
+            // The gateway answers an order it has never seen with
+            // INVALID_REQUEST "Unable to find order ..." (400 or 404).
+            $explanation = strtolower((string) ($body['error']['explanation'] ?? ''));
+            if (in_array($httpStatus, [400, 404], true)
+                && ($body['error']['cause'] ?? null) === 'INVALID_REQUEST'
+                && (str_contains($explanation, 'unable to find order') || str_contains($explanation, 'order not found'))) {
+                return ['state' => 'not_paid', 'captured' => 0.0, 'refunded' => 0.0, 'status' => 'NOT_FOUND'];
+            }
+            Log::warning('Mastercard RETRIEVE_ORDER failed', ['gateway_order_id' => $gatewayOrderId, 'status' => $httpStatus]);
+            return $unknown;
+        }
+
+        $captured = (float) ($body['totalCapturedAmount'] ?? 0);
+        $refunded = (float) ($body['totalRefundedAmount'] ?? 0);
+        $status   = strtoupper((string) ($body['status'] ?? ''));
+        $answer   = ['captured' => $captured, 'refunded' => $refunded, 'status' => $status];
+
+        if ($captured > 0) {
+            return ['state' => $refunded + 0.001 >= $captured ? 'refunded' : 'paid'] + $answer;
+        }
+
+        // A PAY still being processed means the money can yet move.
+        foreach ((array) ($body['transaction'] ?? []) as $transaction) {
+            $type   = strtoupper((string) ($transaction['transaction']['type'] ?? ''));
+            $result = strtoupper((string) ($transaction['result'] ?? ''));
+            if (in_array($type, ['PAYMENT', 'CAPTURE', 'AUTHORIZATION'], true) && $result !== 'FAILURE') {
+                return ['state' => 'unknown'] + $answer;
+            }
+        }
+
+        $noMoneyMoved = [
+            'AUTHENTICATED', 'AUTHENTICATION_INITIATED', 'AUTHENTICATION_NOT_NEEDED',
+            'AUTHENTICATION_UNSUCCESSFUL', 'CANCELLED', 'FAILED', 'INITIATED',
+        ];
+
+        return ['state' => in_array($status, $noMoneyMoved, true) ? 'not_paid' : 'unknown'] + $answer;
+    }
+
+    /**
+     * Did a failed PAY / REFUND certainly not move money? Only a clear
+     * refusal counts; timeouts, 5xx and pending answers stay unknown.
+     *
+     * @param int|null $statusCode null when no HTTP answer came back
+     */
+    private function failureOutcome(?int $statusCode, mixed $body): string
+    {
+        if ($statusCode === null || ! is_array($body)) {
+            return 'unknown';
+        }
+
+        if ($statusCode >= 200 && $statusCode < 300) {
+            $code = (string) ($body['response']['gatewayCode'] ?? '');
+            $open = ['TIMED_OUT', 'UNKNOWN', 'PENDING', 'SUBMITTED', 'SYSTEM_ERROR', 'ACQUIRER_SYSTEM_ERROR', 'APPROVED_PENDING_SETTLEMENT'];
+
+            return ($body['result'] ?? null) === 'FAILURE' && ! in_array($code, $open, true) ? 'declined' : 'unknown';
+        }
+
+        $refused = $statusCode >= 400 && $statusCode < 500
+            && ! in_array($statusCode, [408, 409, 429], true)
+            && isset($body['error']);
+
+        return $refused ? 'declined' : 'unknown';
     }
 }
