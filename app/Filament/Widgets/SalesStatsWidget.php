@@ -19,16 +19,19 @@ class SalesStatsWidget extends BaseWidget
         // Optimize: Use conditional aggregation to get multiple stats in fewer queries
         $todayStats = Order::whereDate('created_at', $today)
             ->where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->selectRaw('COUNT(*) as orders_count, COALESCE(SUM(total), 0) as sales')
             ->first();
 
         $thisMonthStats = Order::where('created_at', '>=', $thisMonth)
             ->where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->selectRaw('COUNT(*) as orders_count, COALESCE(SUM(total), 0) as sales')
             ->first();
 
         $lastMonthSales = Order::whereBetween('created_at', [$lastMonth, $lastMonthEnd])
             ->where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->sum('total');
 
         $todaySales = $todayStats->sales ?? 0;

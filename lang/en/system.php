@@ -88,6 +88,8 @@ return [
     'order_voided' => 'Order voided.',
     'refund_issued' => 'Refund issued successfully.',
     'refund_not_allowed' => 'Refund not allowed',
+    'terminal_order_unpaid' => 'Not paid yet',
+    'terminal_order_unpaid_body' => 'This order waits for its card payment on the kiosk. Use "Void order" to stop it.',
     'gateway_void_failed' => 'Local void recorded but gateway call failed',
     'gateway_void_failed_body' => 'Order state was NOT changed. Check the refund history for the failed entry and contact MPGS support before retrying.',
     'gateway_refund_failed' => 'Local refund recorded but gateway call failed',

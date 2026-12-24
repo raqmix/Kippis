@@ -29,6 +29,7 @@ class StoreRevenueChartWidget extends ChartWidget
         // Use a single query with grouping to get store revenue
         $storeRevenues = Order::where('created_at', '>=', $startDate)
             ->where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->whereHas('store', function ($query) {
                 $query->where('is_active', true);
             })

@@ -26,6 +26,7 @@ class OrdersChartWidget extends ChartWidget
         // Single query to get all data grouped by date
         $dailyStats = Order::whereBetween('created_at', [$startDate, $endDate])
             ->where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->selectRaw('DATE(created_at) as date, COUNT(*) as orders_count, SUM(total) as revenue')
             ->groupBy('date')
             ->orderBy('date')

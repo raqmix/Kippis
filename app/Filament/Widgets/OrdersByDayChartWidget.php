@@ -31,6 +31,7 @@ class OrdersByDayChartWidget extends ChartWidget
         // Use DB aggregation instead of loading all orders
         $dayStats = Order::where('created_at', '>=', $startDate)
             ->where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->selectRaw('DAYOFWEEK(created_at) as day_of_week, COUNT(*) as count')
             ->groupBy('day_of_week')
             ->get();
