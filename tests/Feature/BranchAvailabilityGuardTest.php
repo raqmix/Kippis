@@ -165,6 +165,8 @@ class BranchAvailabilityGuardTest extends TestCase
 
     public function test_squad_checkout_with_available_item_passes_the_guard(): void
     {
+        $this->travelTo(now()->setTime(12, 0)); // the branch must be open
+
         $store = Store::factory()->create(['is_active' => true]);
         $product = Product::factory()->create(['base_price' => 50.00]);
         $product->stores()->attach($store->id, ['is_available' => true]);
