@@ -2,11 +2,14 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Core\Models\Store;
 use App\Core\Repositories\CartRepository;
 use App\Core\Repositories\OrderRepository;
 use App\Core\Repositories\PaymentMethodRepository;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\OrderResource;
+use App\Services\CartPaymentClaim;
+use App\Services\MastercardPaymentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
@@ -21,6 +24,7 @@ class ApplePayController extends Controller
         private OrderRepository $orderRepository,
         private PaymentMethodRepository $paymentMethodRepository,
         private CartRepository $cartRepository,
+        private MastercardPaymentService $mastercardPayment,
     ) {
     }
 
@@ -104,6 +108,25 @@ class ApplePayController extends Controller
             'store_id'      => 'required|integer|exists:stores,id',
         ]);
 
+        $cartId = $this->cartRepository->findActiveCartForWrite($request->user()->id)?->id;
+        if (!$cartId) {
+            return apiError('CART_EMPTY', 'cart_is_empty', 422);
+        }
+
+        $claim = CartPaymentClaim::take($cartId);
+        if (!$claim) {
+            return apiError('PAYMENT_IN_PROGRESS', 'payment_in_progress', 409);
+        }
+
+        try {
+            return $this->processClaimedCart($request, $claim, $cartId);
+        } finally {
+            $claim->close();
+        }
+    }
+
+    private function processClaimedCart(Request $request, CartPaymentClaim $claim, int $cartId): JsonResponse
+    {
         $merchantId   = config('mastercard.merchant_id');
         $apiUsername  = config('mastercard.api_username') ?: $merchantId;
         $apiPassword  = config('mastercard.api_password');
@@ -123,8 +146,29 @@ class ApplePayController extends Controller
         $currency   = config('mastercard.currency', 'EGP');
 
         $cart = $this->cartRepository->findActiveCart($request->user()->id, true);
-        if (!$cart || $cart->items->isEmpty()) {
+        if (!$cart || $cart->id !== $cartId || $cart->items->isEmpty()) {
             return apiError('CART_EMPTY', 'cart_is_empty', 422);
+        }
+
+        // Same checks as OrderController::checkout(), before any charge.
+        $storeId = (int) $request->input('store_id');
+        if (! Store::findOrFail($storeId)->isOpenNow()) {
+            return apiError('BRANCH_CLOSED', 'This branch is closed right now. Try again when it opens.', 422);
+        }
+
+        $unavailableResponse = $this->guardItemsAvailableAtStore(
+            $cart->items
+                ->map(fn ($item) => $this->availabilityLine(
+                    $item->item_type,
+                    $item->product_id,
+                    $item->configuration,
+                    $item->name ?? $item->product?->getName(app()->getLocale())
+                ))
+                ->values(),
+            $storeId
+        );
+        if ($unavailableResponse) {
+            return $unavailableResponse;
         }
 
         $this->cartRepository->recalculate($cart);
@@ -142,6 +186,7 @@ class ApplePayController extends Controller
             return apiError('PAYMENT_TOKEN_INVALID', 'apple_pay_token_invalid', 422);
         }
 
+        $claim->chargeStarted($orderId);
         try {
             /** @var \Illuminate\Http\Client\Response $response */
             $response = Http::withBasicAuth($apiUsername, $apiPassword)->asJson()->put($walletUrl, [
@@ -164,18 +209,25 @@ class ApplePayController extends Controller
                     'status' => $response->status(),
                     'body'   => $response->json(),
                 ]);
+                if ($this->mastercardPayment->failureOutcome($response->status(), $response->json()) === 'unknown') {
+                    return apiError('PAYMENT_UNCONFIRMED', 'payment_unconfirmed', 502);
+                }
+                $claim->settled();
                 return apiError('PAYMENT_FAILED', $response->json('error.explanation') ?? 'apple_pay_payment_failed', 402);
             }
         } catch (\Exception $e) {
-            Log::error('Apple Pay MPGS payment error', ['message' => $e->getMessage()]);
-            return apiError('PAYMENT_ERROR', 'payment_gateway_unreachable', 502);
+            // No answer: the money may have moved, so the claim stays.
+            Log::error('Apple Pay MPGS payment error', ['gateway_order_id' => $orderId, 'message' => $e->getMessage()]);
+            return apiError('PAYMENT_UNCONFIRMED', 'payment_unconfirmed', 502);
         }
 
         $order = $this->orderRepository->createFromCart(
             $cart,
             $paymentMethod->id,
-            (int) $request->input('store_id')
+            $storeId,
+            $orderId // refunds and voids need it to reach the gateway
         );
+        $claim->settled();
 
         return apiSuccess([
             'order_id'    => $order->id,

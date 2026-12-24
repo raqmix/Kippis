@@ -363,6 +363,15 @@ class ViewOrder extends ViewRecord
                                         $html .= '</div>';
                                     }
 
+                                    // What the customer typed under "Special instructions"
+                                    $note = is_string($item['note'] ?? null) ? trim($item['note']) : '';
+                                    if ($note !== '') {
+                                        $html .= '<div style="margin-top: 12px; padding: 8px 12px; border-left: 3px solid #f59e0b; background: #fffbeb;">';
+                                        $html .= '<p style="margin: 0 0 4px 0; font-size: 13px; font-weight: 500; color: #92400e;">' . __('system.special_instructions') . ':</p>';
+                                        $html .= '<p dir="auto" style="margin: 0; font-size: 14px; color: #111827; white-space: pre-wrap; overflow-wrap: anywhere;">' . e($note) . '</p>';
+                                        $html .= '</div>';
+                                    }
+
                                     $html .= '</div>';
 
                                     // Price Info

@@ -22,7 +22,8 @@ class OrderRepository
     }
 
     /**
-     * Create order from cart.
+     * Create order from cart, and close the cart in the same transaction so
+     * it can't be ordered again.
      *
      * @param \App\Core\Models\Cart $cart
      * @param int $paymentMethodId Payment method ID from payment_methods table
@@ -218,6 +219,8 @@ class OrderRepository
                     })
                     ->increment('used_count');
             }
+
+            $cart->update(['abandoned_at' => now()]);
 
             // Dispatch event for real-time notification — afterCommit so
             // listeners (Foodics push, etc.) only see committed state.

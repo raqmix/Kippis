@@ -81,4 +81,10 @@ return [
     'partner_code_already_set' => 'A partner code is already set on your account.',
     'partner_code_set' => 'Partner code added.',
     'birthdate_locked' => 'Birthday can\'t be changed; contact support.',
+
+    // Payments
+    'apple_pay_payment_failed' => 'This payment didn\'t go through. Please try again or use another payment method.',
+    'payment_in_progress' => 'A payment for this cart is already being processed. Please wait a few minutes and check your orders before you try again.',
+    'payment_unconfirmed' => 'We couldn\'t confirm your payment with the bank. Check your orders before you try again, or contact us.',
+    'payment_gateway_error' => 'We couldn\'t reach the bank. Please try again.',
 ];

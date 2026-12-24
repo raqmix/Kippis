@@ -80,7 +80,7 @@ class MastercardPaymentService
             Log::error('Mastercard INITIATE_AUTHENTICATION failed', ['status' => $statusCode, 'body' => $body]);
             return [
                 'success' => false, 'error' => 'INITIATE_AUTH_FAILED',
-                'message' => $body['error']['explanation'] ?? $body['error']['message'] ?? $e->getMessage(),
+                'message' => $body['error']['explanation'] ?? $body['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
             ];
         }
@@ -196,7 +196,7 @@ class MastercardPaymentService
             return [
                 'success' => false,
                 'error'   => 'AUTH_PAYER_FAILED',
-                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? $e->getMessage(),
+                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
             ];
         }
@@ -347,7 +347,7 @@ class MastercardPaymentService
             return [
                 'success' => false,
                 'error'   => 'PAY_FAILED',
-                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? $e->getMessage(),
+                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
                 'outcome' => $this->failureOutcome($e->hasResponse() ? $statusCode : null, $responseBody),
             ];
@@ -517,7 +517,7 @@ class MastercardPaymentService
      *
      * @param int|null $statusCode null when no HTTP answer came back
      */
-    private function failureOutcome(?int $statusCode, mixed $body): string
+    public function failureOutcome(?int $statusCode, mixed $body): string
     {
         if ($statusCode === null || ! is_array($body)) {
             return 'unknown';
