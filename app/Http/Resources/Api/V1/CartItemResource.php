@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources\Api\V1;
 
+use App\Http\Resources\Api\V1\Support\FoodicsOptionList;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -23,6 +24,7 @@ class CartItemResource extends JsonResource
             'quantity' => $this->quantity,
             'price' => (float) $this->price,
             'note' => $this->note,
+            'foodics_options' => FoodicsOptionList::for($request, $this->configuration),
         ];
 
         // Handle product items

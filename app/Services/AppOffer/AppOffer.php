@@ -2,16 +2,18 @@
 
 namespace App\Services\AppOffer;
 
+use App\Core\Models\Order;
 use App\Core\Models\Setting;
 use App\Support\ClientPlatform;
 
 /**
- * The app-only discount ("30% off every order in the app").
+ * The app-only discount ("30% off your first order").
  *
  * Settings (admin: Filament > App Rewards):
  *   app_offer.enabled    bool,  default true
  *   app_offer.percent    0-100, default 30
  *   app_offer.platforms  array, default ['mobile']
+ *   app_offer.first_order_only  bool, default true
  *   app_offer.label_en / app_offer.label_ar  optional overrides of the
  *                        lang('app_offer.label') text
  *
@@ -50,10 +52,20 @@ class AppOffer
         return $platform !== null && in_array($platform, $this->platforms(), true);
     }
 
-    /** Should a cart / order on $platform get the app discount right now? */
-    public function appliesTo(?string $platform): bool
+    public function firstOrderOnly(): bool
     {
-        return $this->enabled() && $this->isAppPlatform($platform);
+        return (bool) Setting::get('app_offer.first_order_only', true);
+    }
+
+    /**
+     * Should a cart on $platform get the app discount right now? A guest cart
+     * (no customer yet) does; it is priced again once the customer signs in.
+     */
+    public function appliesTo(?string $platform, ?int $customerId): bool
+    {
+        return $this->enabled()
+            && $this->isAppPlatform($platform)
+            && (! $this->firstOrderOnly() || $customerId === null || ! Order::customerHasOrdered($customerId));
     }
 
     /** EGP off for a discountable base, rounded to piasters. */
@@ -73,7 +85,7 @@ class AppOffer
             return str_replace(':percent', $this->percentLabel(), $override);
         }
 
-        return __('app_offer.label', ['percent' => $this->percentLabel()], $locale);
+        return __($this->firstOrderOnly() ? 'app_offer.label_first_order' : 'app_offer.label', ['percent' => $this->percentLabel()], $locale);
     }
 
     public function percentLabel(): string

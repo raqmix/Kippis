@@ -384,4 +384,55 @@ class AppOfferTest extends TestCase
         $this->assertSame([$cat->id], Setting::get('rewards.free_coffee.category_ids'));
         $this->assertSame(130, Setting::get('rewards.free_coffee.max_value'));
     }
+
+    public function test_app_discount_is_for_the_first_order_only(): void
+    {
+        $product = Product::factory()->create(['base_price' => 100]);
+        $cart = $this->cartWith([[$product, 1]], self::MOBILE);
+        $this->assertEquals(30.00, (float) $cart->app_discount);
+
+        // An unpaid or cancelled order does not use up the offer.
+        $order = Order::factory()->create(['customer_id' => $this->customer->id, 'status' => 'pending_payment']);
+        $cart->fresh()->recalculate();
+        $this->assertEquals(30.00, (float) $cart->fresh()->app_discount);
+        $order->update(['status' => 'cancelled']);
+        $cart->fresh()->recalculate();
+        $this->assertEquals(30.00, (float) $cart->fresh()->app_discount);
+
+        // A cart priced before that order went through loses it too.
+        $order->update(['status' => 'received']);
+        $cart->fresh()->recalculate();
+        $this->assertEquals(0.0, (float) $cart->fresh()->app_discount);
+        $this->assertEquals(100.00, (float) $cart->fresh()->total);
+
+        Setting::set('app_offer.first_order_only', false, 'boolean', 'app_offer');
+        $cart->fresh()->recalculate();
+        $this->assertEquals(30.00, (float) $cart->fresh()->app_discount);
+    }
+
+    public function test_checkout_of_a_second_order_charges_the_full_price(): void
+    {
+        $this->store->update(['open_time' => null, 'close_time' => null]);
+        $product = Product::factory()->create(['base_price' => 100]);
+        $cart = $this->cartWith([[$product, 1]], self::MOBILE);
+        $this->assertEquals(70.00, (float) $cart->total);
+        Order::factory()->create(['customer_id' => $this->customer->id, 'status' => 'completed']);
+
+        $payment = PaymentMethod::create(['name' => 'Cash', 'code' => 'cash', 'is_active' => true]);
+        $this->actingAs($this->customer, 'api')->withHeaders(self::MOBILE)
+            ->postJson('/api/v1/orders/checkout', ['payment_method_id' => $payment->id])->assertSuccessful();
+
+        $order = Order::where('customer_id', $this->customer->id)->latest('id')->firstOrFail();
+        $this->assertEquals(100.00, (float) $order->total);
+        $this->assertEquals(0.0, (float) $order->app_discount);
+    }
+
+    public function test_banner_text_follows_the_first_order_switch(): void
+    {
+        $this->getJson('/api/v1/app-config')->assertOk()
+            ->assertJsonPath('data.app_offer.label_en', '30% off your first order');
+        Setting::set('app_offer.first_order_only', false, 'boolean', 'app_offer');
+        $this->getJson('/api/v1/app-config')->assertOk()
+            ->assertJsonPath('data.app_offer.label_en', '30% off every order in the app');
+    }
 }
