@@ -86,6 +86,14 @@ class CartItemResource extends JsonResource
                 $base['foodics_option_ids'] = $this->configuration['foodics_option_ids'];
             }
 
+            // App versions up to 1.0.8 read a line's choices only from
+            // `configuration`. Without it they drop the extras and send the
+            // line back without them on the next sync.
+            $choices = $this->productChoices();
+            if ($choices !== null) {
+                $base['configuration'] = $choices;
+            }
+
             // Backward compatibility: include modifiers_snapshot if present
             if ($this->modifiers_snapshot) {
                 $base['modifiers'] = $this->modifiers_snapshot;
@@ -100,6 +108,32 @@ class CartItemResource extends JsonResource
         }
 
         return $base;
+    }
+
+    /**
+     * A product line's choices in the shape mix lines use, or null when it has none.
+     */
+    private function productChoices(): ?array
+    {
+        $optionIds = array_map('intval', array_values($this->configuration['foodics_option_ids'] ?? []));
+        $modifiers = [];
+        foreach ($this->configuration['addons'] ?? [] as $addon) {
+            $id = $addon['modifier_id'] ?? $addon['id'] ?? null;
+            if ($id !== null) {
+                $modifiers[] = ['id' => (int) $id, 'level' => (int) ($addon['level'] ?? 1)];
+            }
+        }
+
+        if ($optionIds === [] && $modifiers === []) {
+            return null;
+        }
+
+        return [
+            'base_id' => null,
+            'extras' => [],
+            'modifiers' => $modifiers,
+            'foodics_option_ids' => $optionIds,
+        ];
     }
 
     /**
