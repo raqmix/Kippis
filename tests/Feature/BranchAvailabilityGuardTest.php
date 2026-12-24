@@ -191,6 +191,7 @@ class BranchAvailabilityGuardTest extends TestCase
 
     public function test_app_checkout_rejects_item_switched_off_at_branch(): void
     {
+        $this->travelTo(now('Africa/Cairo')->setTime(14, 0)); // branches are closed at night
         $store = Store::factory()->create(['is_active' => true, 'receive_online_orders' => true]);
         $product = Product::factory()->create(['base_price' => 50.00]);
         $product->stores()->attach($store->id, ['is_available' => true]);

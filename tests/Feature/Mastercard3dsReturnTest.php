@@ -48,8 +48,10 @@ class Mastercard3dsReturnTest extends TestCase
         $second = $this->post(self::URL)->assertOk();
 
         $order = Order::sole();
-        $this->assertStringContainsString("https://front.test/orders/{$order->id}?success=true", $first->getContent());
-        $this->assertSame($first->getContent(), $second->getContent());
+        // Compare the redirect, not the whole page: Livewire may add its assets to either one.
+        $redirect = "window.top.location.href=\"https://front.test/orders/{$order->id}?success=true\"";
+        $this->assertStringContainsString($redirect, $first->getContent());
+        $this->assertStringContainsString($redirect, $second->getContent());
     }
 
     public function test_return_arriving_during_the_charge_does_not_charge_or_order_again(): void
