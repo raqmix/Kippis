@@ -273,6 +273,16 @@ Route::middleware('api.locale')->group(function () {
         // Orders
         Route::post('/orders/checkout', [\App\Http\Controllers\Api\V1\Kiosk\KioskOrderController::class, 'checkout']);
 
+        // Card terminal next to the kiosk (KIP-43)
+        Route::get('/terminal', [\App\Http\Controllers\Api\V1\Kiosk\KioskTerminalPaymentController::class, 'config']);
+        Route::prefix('/orders/{id}')->whereNumber('id')->controller(\App\Http\Controllers\Api\V1\Kiosk\KioskTerminalPaymentController::class)->group(function () {
+            Route::post('/terminal-attempts', 'start');
+            Route::post('/terminal-attempts/{attemptId}/result', 'result');
+            Route::get('/payment', 'show');
+            Route::post('/payment/pay-at-cashier', 'payAtCashier');
+            Route::post('/payment/cancel', 'cancel');
+        });
+
         // Payment Methods
         Route::get('/payment-methods', [\App\Http\Controllers\Api\V1\Kiosk\KioskPaymentMethodController::class, 'index']);
         Route::get('/payment-methods/{id}', [\App\Http\Controllers\Api\V1\Kiosk\KioskPaymentMethodController::class, 'show']);

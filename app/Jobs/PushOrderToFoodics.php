@@ -92,6 +92,14 @@ class PushOrderToFoodics implements ShouldQueue
             return;
         }
 
+        // Kiosk card terminal (KIP-43): the branch must not make a drink
+        // nobody paid for, whoever dispatched this job.
+        if ($order->isTerminalOrder() && ($order->status === 'pending_payment'
+            || ($order->payment_method !== 'cash' && ! $order->isPaidOnTerminal()))) {
+            Log::warning('FOODICS_PUSH_SKIPPED_TERMINAL_UNPAID', ['order_id' => $order->id]);
+            return;
+        }
+
         $branchId = $order->store?->foodics_branch_id;
         if (! $branchId) {
             Log::warning('FOODICS_PUSH_SKIPPED_NO_BRANCH', [
@@ -333,6 +341,11 @@ class PushOrderToFoodics implements ShouldQueue
     public static function paymentLabel(Order $order): string
     {
         $code = (string) ($order->paymentMethod?->code ?? $order->payment_method ?? '');
+
+        // Only paid terminal orders get here; one moved to the counter is 'cash'.
+        if ($code === 'card' && $order->isTerminalOrder()) {
+            return 'PAID AT KIOSK - Card';
+        }
 
         return match ($code) {
             'cash'      => 'CASH - collect at counter',

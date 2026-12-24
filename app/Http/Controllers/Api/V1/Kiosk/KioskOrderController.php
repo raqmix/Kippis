@@ -7,9 +7,10 @@ use App\Core\Repositories\CartRepository;
 use App\Core\Repositories\OrderRepository;
 use App\Exceptions\AppOnlyProductException;
 use App\Http\Controllers\Controller;
+use App\Http\Exceptions\ApiException;
 use App\Http\Resources\Api\V1\OrderResource;
-use App\Integrations\Foodics\Services\FoodicsClient;
-use App\Jobs\PushOrderToFoodics;
+use App\Services\Kiosk\KioskFoodicsPush;
+use App\Services\Kiosk\TerminalPaymentService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -29,12 +30,11 @@ class KioskOrderController extends Controller
     /** Matches the orders.idempotency_key column length. */
     private const IDEMPOTENCY_KEY_MAX = 100;
 
-    /** Delay before the safety-net queued push after an inline fallback. */
-    private const FALLBACK_PUSH_DELAY_SECONDS = 30;
-
     public function __construct(
         private OrderRepository $orderRepository,
-        private CartRepository $cartRepository
+        private CartRepository $cartRepository,
+        private KioskFoodicsPush $foodicsPush,
+        private TerminalPaymentService $terminalPayments
     ) {
     }
 
@@ -46,6 +46,7 @@ class KioskOrderController extends Controller
      * @bodyParam payment_method string required Payment method. Options: `cash`, `card`, `online`. Example: cash
      * @bodyParam items array required Array of cart items. Each item should have: product_id, item_type, name, quantity, modifiers (optional), configuration (optional), note (optional). Prices are recomputed server-side and any client-supplied price/subtotal/discount/total is ignored.
      * @bodyParam promo_code string optional Promo code to apply
+     * @bodyParam terminal boolean optional With `payment_method: card`: the customer pays on the card terminal next to the kiosk. The order waits as pending_payment, is not sent to Foodics yet, and the answer also has `payment` (see "Payment state"). Needs an Idempotency-Key. Example: true
      *
      * @header Idempotency-Key Optional opaque key (the kiosk sends a UUID v4) per checkout attempt. A repeat with the same key at the same store within 24 hours returns the original order (same 201 body, header `Idempotent-Replayed: true`) without creating or pushing a new one. Max 100 characters. Example: 3f0c7a52-8a43-4f0e-9a51-2d4c1f6b9e10
      *
@@ -93,6 +94,20 @@ class KioskOrderController extends Controller
         
         $paymentMethod = $request->input('payment_method');
         
+        // Card terminal next to the kiosk (KIP-43): the order waits for the money.
+        $terminal = $request->boolean('terminal');
+        if ($terminal) {
+            if ($paymentMethod !== 'card') {
+                return apiError('VALIDATION_ERROR', 'terminal_needs_card', 422);
+            }
+            if (! $this->terminalPayments->enabledFor((int) $store->id)) {
+                return apiError('TERMINAL_DISABLED', 'terminal_disabled', 422);
+            }
+            if ($idempotencyKey === null) {
+                return apiError('VALIDATION_ERROR', 'idempotency_key_required', 422);
+            }
+        }
+
         // Money fields (items.*.price, subtotal, discount, total) are accepted for
         // backward compatibility but ignored — prices are recomputed server-side.
         $rules = [
@@ -151,14 +166,16 @@ class KioskOrderController extends Controller
             // Create guest order directly from items. Prices/totals are recomputed
             // server-side inside the repository — client money fields are ignored.
             try {
-                $order = $this->orderRepository->createFromItems(
-                    $store->id,
-                    $items,
-                    $paymentMethod,
-                    $promoCode,
-                    $posCode,
-                    $idempotencyKey
-                );
+                $order = $terminal
+                    ? $this->orderRepository->createForTerminal($store->id, $items, $promoCode, $idempotencyKey)
+                    : $this->orderRepository->createFromItems(
+                        $store->id,
+                        $items,
+                        $paymentMethod,
+                        $promoCode,
+                        $posCode,
+                        $idempotencyKey
+                    );
             } catch (UniqueConstraintViolationException $e) {
                 // A concurrent request with the same key won the insert (the
                 // unique index on store_id + idempotency_key). Ours rolled
@@ -173,15 +190,22 @@ class KioskOrderController extends Controller
                 return $this->checkoutResponse($winner, replayed: true);
             }
 
+            // Not paid yet: nothing goes to Foodics before the approval.
+            if ($terminal) {
+                return $this->checkoutResponse($order);
+            }
+
             // Push to Foodics inline so the kiosk can print the Foodics POS
             // number on the receipt right away. Bounded by a short timeout
             // (kiosk customers can't wait the global 30s ceiling); on any
             // failure we fall back to the OrderCreated → queued job path so
             // the kitchen still gets the order, just async.
-            $this->pushToFoodicsInline($order);
+            $this->foodicsPush->pushInline($order);
             $order->refresh();
 
             return $this->checkoutResponse($order);
+        } catch (ApiException $e) {
+            return apiError($e->getErrorCode(), $e->getMessage(), $e->getStatusCode());
         } catch (AppOnlyProductException $e) {
             return apiError('APP_ONLY_PRODUCT', 'app_only_product', 422);
         } catch (\InvalidArgumentException $e) {
@@ -198,13 +222,17 @@ class KioskOrderController extends Controller
      */
     private function checkoutResponse(Order $order, bool $replayed = false): JsonResponse
     {
-        $response = apiSuccess([
+        $data = [
             'order_id' => $order->id,
             'pickup_code' => $order->pickup_code,
             'total' => (float) $order->total,
             'foodics_reference' => $order->foodics_reference,
             'foodics_order_id' => $order->foodics_order_id,
-        ], 'order_created', 201);
+        ];
+        if ($order->isTerminalOrder()) {
+            $data['payment'] = $this->terminalPayments->state($order);
+        }
+        $response = apiSuccess($data, 'order_created', 201);
 
         if ($replayed) {
             $response->headers->set('Idempotent-Replayed', 'true');
@@ -244,46 +272,5 @@ class KioskOrderController extends Controller
         }
 
         return $order;
-    }
-
-    /**
-     * Run the Foodics push job synchronously so the response carries the
-     * Foodics reference — but only if it can go right now. The client is
-     * in fail-fast mode: no waiting on the shared rate limiter, no 429/503
-     * retry sleeps, and the whole push (every HTTP call in it) is capped at
-     * foodics.kiosk_inline_timeout seconds (default 8). Anything slower is
-     * left to the queue so the kiosk (30s HTTP timeout) always gets its
-     * answer and the customer doesn't retry into a duplicate order.
-     */
-    private function pushToFoodicsInline(Order $order): void
-    {
-        $budget = (float) config('foodics.kiosk_inline_timeout', 8);
-
-        try {
-            $client = app(FoodicsClient::class)->withDeadline($budget);
-            (new PushOrderToFoodics($order->id))->handle($client);
-        } catch (\Throwable $e) {
-            Log::warning('FOODICS_PUSH_INLINE_FAILED_FALLBACK_QUEUED', [
-                'order_id' => $order->id,
-                'error_class' => $e::class,
-                'error' => $e->getMessage(),
-            ]);
-
-            // The OrderCreated listener already queued a PushOrderToFoodics
-            // job, but a worker that picked it up while we held the push
-            // lock skipped it (FOODICS_PUSH_SKIPPED_LOCKED) and won't retry.
-            // Queue one more as a safety net. The job is idempotent: it exits
-            // if the order already has a foodics_order_id, and the lock stops
-            // two copies pushing at once.
-            try {
-                PushOrderToFoodics::dispatch($order->id)
-                    ->delay(now()->addSeconds(self::FALLBACK_PUSH_DELAY_SECONDS));
-            } catch (\Throwable $dispatchError) {
-                Log::error('FOODICS_PUSH_FALLBACK_DISPATCH_FAILED', [
-                    'order_id' => $order->id,
-                    'error' => $dispatchError->getMessage(),
-                ]);
-            }
-        }
     }
 }
