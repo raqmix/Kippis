@@ -188,7 +188,7 @@ class MixController extends Controller
                 'maximum_options' => (int) ($modifier->pivot->maximum_options ?? 1),
                 'free_options'    => (int) ($modifier->pivot->free_options ?? 0),
                 'sort_order'      => (int) ($modifier->pivot->sort_order ?? 0),
-                'options'         => $modifier->activeOptions->map(function ($option) {
+                'options'         => $modifier->sellableOptions()->map(function ($option) {
                     return [
                         'id'       => $option->id,
                         'name'     => $option->getName(app()->getLocale()),

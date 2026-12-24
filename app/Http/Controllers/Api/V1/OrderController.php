@@ -972,10 +972,13 @@ class OrderController extends Controller
                 }
 
                 // Paid extras picked from Foodics. Options switched off since
-                // the order are dropped, as they are not charged for either.
+                // the order, or blocked for this product, are dropped: they
+                // are not charged for either.
                 $foodicsOptionIds = array_map('intval', (array) ($item['configuration']['foodics_option_ids'] ?? []));
                 if ($foodicsOptionIds) {
-                    $activeIds = FoodicsModifierOption::whereIn('id', $foodicsOptionIds)->where('is_active', true)->pluck('id')->all();
+                    $activeIds = FoodicsModifierOption::whereIn('id', $foodicsOptionIds)->where('is_active', true)
+                        ->whereNotIn('foodics_id', $product->foodicsModifiers->flatMap->excludedFoodicsIds())
+                        ->pluck('id')->all();
                     $foodicsOptionIds = array_values(array_intersect($foodicsOptionIds, $activeIds));
                 }
 
