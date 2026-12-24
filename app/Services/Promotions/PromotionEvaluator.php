@@ -221,12 +221,7 @@ class PromotionEvaluator
         if (!$customer) {
             return false;
         }
-        // "First order" = no completed/delivered order yet. We don't
-        // count pending_payment or cancelled — the customer hasn't
-        // actually transacted in either case.
-        return !Order::where('customer_id', $customer->id)
-            ->whereNotIn('status', ['cancelled', 'pending_payment'])
-            ->exists();
+        return ! Order::customerHasOrdered($customer->id);
     }
 
     private function passesDayOfWeek(PromoCode $promo): bool

@@ -53,6 +53,7 @@ class AppRewardsSettings extends Page implements HasForms
     {
         $this->form->fill([
             'app_offer_enabled'  => (bool) Setting::get('app_offer.enabled', true),
+            'app_offer_first_order_only' => (bool) Setting::get('app_offer.first_order_only', true),
             'app_offer_percent'  => (int) Setting::get('app_offer.percent', 30),
             'app_offer_label_en' => (string) Setting::get('app_offer.label_en', ''),
             'app_offer_label_ar' => (string) Setting::get('app_offer.label_ar', ''),
@@ -90,6 +91,8 @@ class AppRewardsSettings extends Page implements HasForms
                 ->schema([
                     Forms\Components\Toggle::make('app_offer_enabled')
                         ->label(__('rewards.admin.app_offer_enabled')),
+                    Forms\Components\Toggle::make('app_offer_first_order_only')
+                        ->label(__('rewards.admin.app_offer_first_order_only')),
                     Forms\Components\TextInput::make('app_offer_percent')
                         ->label(__('rewards.admin.app_offer_percent'))
                         ->numeric()->minValue(0)->maxValue(100)->suffix('%')->required(),
@@ -200,6 +203,7 @@ class AppRewardsSettings extends Page implements HasForms
 
         $map = [
             'app_offer_enabled'  => ['app_offer.enabled',  'boolean', 'app_offer'],
+            'app_offer_first_order_only' => ['app_offer.first_order_only', 'boolean', 'app_offer'],
             'app_offer_percent'  => ['app_offer.percent',  'number',  'app_offer'],
             'app_offer_label_en' => ['app_offer.label_en', 'string',  'app_offer'],
             'app_offer_label_ar' => ['app_offer.label_ar', 'string',  'app_offer'],

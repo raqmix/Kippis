@@ -25,6 +25,7 @@ return [
         'app_offer' => 'App-only discount',
         'app_offer_help' => 'Discount on orders placed from the mobile app. The larger of this and a promo code applies.',
         'app_offer_enabled' => 'Enabled',
+        'app_offer_first_order_only' => 'First order only (once per customer)',
         'app_offer_percent' => 'Percent off',
         'app_offer_label_en' => 'Banner text (English, optional)',
         'app_offer_label_ar' => 'Banner text (Arabic, optional)',

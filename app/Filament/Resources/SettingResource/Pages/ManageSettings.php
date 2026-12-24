@@ -110,20 +110,26 @@ class ManageSettings extends Page implements HasForms
             Actions\Action::make('save')
                 ->label(__('system.save'))
                 ->icon('heroicon-o-check')
-                ->action(function () {
-                    $data = $this->form->getState();
-                    foreach ($data as $key => $value) {
-                        $type = $key === 'working_application' ? 'boolean' : 'string';
-                        Setting::set($key, $value, $type, $this->getGroupForKey($key));
-                    }
-                        Notification::make()
-                            ->title(__('system.settings_saved_successfully'))
-                            ->body(__('system.changes_have_been_applied'))
-                            ->success()
-                            ->send();
-                })
+                ->action(fn () => $this->save())
                 ->requiresConfirmation(false),
         ];
+    }
+
+    /**
+     * Also called by the form itself when someone presses Enter in a field.
+     */
+    public function save(): void
+    {
+        foreach ($this->form->getState() as $key => $value) {
+            $type = $key === 'working_application' ? 'boolean' : 'string';
+            Setting::set($key, $value, $type, $this->getGroupForKey($key));
+        }
+
+        Notification::make()
+            ->title(__('system.settings_saved_successfully'))
+            ->body(__('system.changes_have_been_applied'))
+            ->success()
+            ->send();
     }
 
     protected function getGroupForKey(string $key): string
