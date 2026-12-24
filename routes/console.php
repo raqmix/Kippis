@@ -30,6 +30,12 @@ Schedule::command('queue:work --queue=foodics,default --tries=3 --max-time=55 --
     ->withoutOverlapping(2)
     ->runInBackground();
 
+// Squad split payments — ask the gateway about charges without a clear
+// answer, retry failed refunds and close squads past their payment deadline
+// (the delayed FinalizeSquadOrderJob can be lost). Every step is idempotent.
+// In the background, so a slow gateway does not hold up the other tasks.
+Schedule::command('squad:settle-payments')->everyMinute()->withoutOverlapping(10)->runInBackground();
+
 // Prune old analytics, anonymize archived orders, hard-delete expired customers — daily at 02:00
 Schedule::command('data:prune')->dailyAt('02:00')->withoutOverlapping()->runInBackground();
 

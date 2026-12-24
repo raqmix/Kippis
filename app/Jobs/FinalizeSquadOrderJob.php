@@ -16,9 +16,9 @@ use Illuminate\Support\Facades\Log;
  * filters the items_snapshot to paid members and creates the Order
  * (which then dispatches PushOrderToFoodics via OrderCreated).
  *
- * Idempotent — the finalizer itself acquires a Cache::lock per session
- * and exits early if the session is already terminal. Host's manual
- * "Push now" tap can race this safely.
+ * Idempotent — the finalizer locks the session row and exits early if the
+ * session is already terminal. Host's manual "Push now" tap can race this
+ * safely. If this job is lost, the squad:settle-payments sweep does the same.
  */
 class FinalizeSquadOrderJob implements ShouldQueue
 {
@@ -50,8 +50,20 @@ class FinalizeSquadOrderJob implements ShouldQueue
             return;
         }
 
+        if (! $session->isPastPaymentDeadline()) {
+            // The sync queue ignores the delay; members still have time to pay.
+            return;
+        }
+
         try {
             $service->finalizeSquadOrder($session, reason: 'deadline_elapsed');
+        } catch (\DomainException $e) {
+            // Nobody paid, or a charge is still being checked (the sweep
+            // comes back for that one). Not a job failure.
+            Log::info('SQUAD_FINALIZE_NOT_DONE', [
+                'squad_session_id' => $session->id,
+                'reason'           => $e->getMessage(),
+            ]);
         } catch (\Throwable $e) {
             Log::error('SQUAD_FINALIZE_FAILED', [
                 'squad_session_id' => $session->id,

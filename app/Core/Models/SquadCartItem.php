@@ -10,12 +10,14 @@ class SquadCartItem extends Model
     protected $fillable = [
         'squad_session_id', 'squad_member_id', 'product_id',
         'product_kind', 'quantity', 'modifiers', 'note', 'unit_price',
+        'item_type', 'ref_id', 'name', 'configuration',
     ];
 
     protected function casts(): array
     {
         return [
             'modifiers'  => 'array',
+            'configuration' => 'array',
             'quantity'   => 'integer',
             'unit_price' => 'integer',
         ];

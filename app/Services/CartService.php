@@ -39,6 +39,20 @@ class CartService
             throw new AppOnlyProductException();
         }
 
+        return $this->cartRepository->addItemUnified(
+            $cart,
+            $this->buildProductLine($product, $quantity, $addons, $note, $foodicsOptionIds)
+        );
+    }
+
+    /**
+     * Price a product line on the server. Shared by the normal cart and the
+     * squad cart so both always charge the same amount.
+     *
+     * @throws \InvalidArgumentException
+     */
+    public function buildProductLine(Product $product, int $quantity, array $addons = [], ?string $note = null, array $foodicsOptionIds = []): array
+    {
         // Calculate price with addons
         $priceResult = $this->mixPriceCalculator->calculateProductWithAddons($product, $addons);
 
@@ -59,7 +73,7 @@ class CartService
             ];
         }
 
-        $payload = [
+        return [
             'product_id' => $product->id,
             'quantity' => $quantity,
             'price' => round($priceResult['total'] + $foodicsOptionsTotal, 2),
@@ -69,8 +83,6 @@ class CartService
             'configuration' => $configuration,
             'note' => $note,
         ];
-
-        return $this->cartRepository->addItemUnified($cart, $payload);
     }
 
     /**
@@ -95,6 +107,25 @@ class CartService
         ?string $name = null,
         ?string $note = null
     ): \App\Core\Models\CartItem {
+        return $this->cartRepository->addItemUnified(
+            $cart,
+            $this->buildMixLine($itemType, $configuration, $quantity, $refId, $name, $note)
+        );
+    }
+
+    /**
+     * Price a mix line on the server. Shared with the squad cart.
+     *
+     * @throws \InvalidArgumentException
+     */
+    public function buildMixLine(
+        string $itemType,
+        array $configuration,
+        int $quantity = 1,
+        ?int $refId = null,
+        ?string $name = null,
+        ?string $note = null
+    ): array {
         if (!in_array($itemType, ['mix', 'creator_mix'])) {
             throw new \InvalidArgumentException("Invalid item type: {$itemType}");
         }
@@ -104,7 +135,7 @@ class CartService
         // Price = product base price + sum of selected option prices. We set
         // product_id so the line maps cleanly through the Foodics order push.
         if (!empty($configuration['foodics_option_ids'])) {
-            return $this->addFoodicsMixToCart($cart, $itemType, $configuration, $quantity, $refId, $name, $note);
+            return $this->buildFoodicsMixLine($itemType, $configuration, $quantity, $refId, $name, $note);
         }
 
         // Calculate price
@@ -115,7 +146,7 @@ class CartService
             $name = $itemType === 'creator_mix' ? 'Creator Mix' : 'Custom Mix';
         }
 
-        $payload = [
+        return [
             'quantity' => $quantity,
             'price' => $priceResult['total'],
             'item_type' => $itemType,
@@ -124,27 +155,24 @@ class CartService
             'configuration' => $configuration,
             'note' => $note,
         ];
-
-        return $this->cartRepository->addItemUnified($cart, $payload);
     }
 
     /**
-     * Add a Foodics-native build-your-mix to the cart. The mix resolves to the
+     * Price a Foodics-native build-your-mix line. The mix resolves to the
      * configured Build Your Mix product (config mix.foodics_product_id) plus the
      * selected Foodics modifier option ids. Stored with product_id set so the
      * order push can map it to Foodics; configuration carries the option ids.
      *
      * @throws \InvalidArgumentException
      */
-    private function addFoodicsMixToCart(
-        Cart $cart,
+    private function buildFoodicsMixLine(
         string $itemType,
         array $configuration,
         int $quantity,
         ?int $refId,
         ?string $name,
         ?string $note
-    ): \App\Core\Models\CartItem {
+    ): array {
         $mixProductId = config('mix.foodics_product_id');
         $product = $mixProductId ? Product::find($mixProductId) : null;
 
@@ -168,7 +196,7 @@ class CartService
             $name = $itemType === 'creator_mix' ? 'Creator Mix' : 'Custom Mix';
         }
 
-        $payload = [
+        return [
             'product_id'    => $product->id,
             'quantity'      => $quantity,
             'price'         => $price,
@@ -178,8 +206,6 @@ class CartService
             'configuration' => ['foodics_option_ids' => $optionIds],
             'note'          => $note,
         ];
-
-        return $this->cartRepository->addItemUnified($cart, $payload);
     }
 }
 

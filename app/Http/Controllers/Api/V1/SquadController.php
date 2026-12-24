@@ -7,15 +7,17 @@ use App\Core\Models\SquadMember;
 use App\Core\Models\SquadPayment;
 use App\Core\Models\SquadSession;
 use App\Core\Models\Store;
+use App\Exceptions\SquadException;
 use App\Http\Controllers\Controller;
+use App\Services\Squad\SquadPricing;
 use App\Services\SquadOrderService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\Response;
 
 class SquadController extends Controller
 {
-    public function __construct(private SquadOrderService $service) {}
+    public function __construct(private SquadOrderService $service, private SquadPricing $pricing) {}
 
     /** GET /api/v1/squad — list current user's active squads (host or member) */
     public function index(): JsonResponse
@@ -47,7 +49,7 @@ class SquadController extends Controller
         try {
             $session = $this->service->createSession($customer);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
 
         return apiSuccess(['session' => $this->formatSession($session)], 201);
@@ -62,7 +64,7 @@ class SquadController extends Controller
         try {
             $member = $this->service->joinSession($customer, strtoupper($data['invite_code']));
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
 
         $session = $member->session->load(['host', 'store', 'members']);
@@ -84,7 +86,7 @@ class SquadController extends Controller
         try {
             $this->service->cancelSession($customer, $session);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
         return apiSuccess(['message' => 'Session cancelled.']);
     }
@@ -111,20 +113,12 @@ class SquadController extends Controller
                 422,
             );
         }
-        if ($session->isAwaitingPayments()) {
-            return apiError(
-                'SQUAD_ERROR',
-                'You cannot leave while payments are being collected.',
-                422,
-            );
-        }
 
-        // Drop this member's cart lines along with their membership
-        // so totals reflect reality post-leave.
-        DB::transaction(function () use ($session, $membership) {
-            $session->cartItems()->where('squad_member_id', $membership->id)->delete();
-            $membership->delete();
-        });
+        try {
+            $this->service->leaveSession($membership);
+        } catch (\DomainException $e) {
+            return $this->squadError($e);
+        }
 
         return apiSuccess(['message' => 'You left the squad.']);
     }
@@ -136,7 +130,7 @@ class SquadController extends Controller
         try {
             $this->service->lockSession($customer, $session);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
         return apiSuccess(['message' => 'Session locked.']);
     }
@@ -166,14 +160,14 @@ class SquadController extends Controller
         // Same per-branch availability guard as the single-customer checkout:
         // a squad cart built before an item was switched off at this branch
         // must not start split-pay.
+        $items = $session->cartItems()->with('product')->get();
         $unavailableResponse = $this->guardItemsAvailableAtStore(
-            $session->cartItems()->with('product')->get()
-                ->filter(fn (SquadCartItem $item) => $item->product_id)
-                ->map(fn (SquadCartItem $item) => [
-                    'product_id' => (int) $item->product_id,
-                    'name' => $item->product?->getName(app()->getLocale()),
-                ])
-                ->values(),
+            $items->map(fn (SquadCartItem $item) => $this->availabilityLine(
+                $item->item_type,
+                $item->product_id,
+                $item->configuration,
+                $item->name ?? $item->product?->getName(app()->getLocale())
+            ))->values(),
             // Finalize sends the order to the session's store once it is set.
             (int) ($session->store_id ?? $store->id)
         );
@@ -182,9 +176,14 @@ class SquadController extends Controller
         }
 
         try {
-            $session = $this->service->initiateSplitCheckout($customer, $session, $store, $data);
+            $session = $this->service->initiateSplitCheckout(
+                $customer,
+                $session,
+                $store,
+                $data + ['checked_item_ids' => $items->pluck('id')->all()]
+            );
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
 
         $session->load(['host', 'store', 'members', 'cartItems.product', 'payments']);
@@ -202,7 +201,7 @@ class SquadController extends Controller
         try {
             $result = $this->service->startPayment($customer, $session);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
 
         $payment = $result['payment'];
@@ -216,6 +215,8 @@ class SquadController extends Controller
             'gateway' => [
                 'session_id'     => $result['session_id'],
                 'session_js_url' => $result['session_js_url'],
+                // The app loads the card form with this as the page origin.
+                'webview_base_url' => $result['webview_base_url'],
                 'gateway_order'  => $result['gateway_order'],
                 'transaction_id' => $result['transaction_id'],
                 'amount_egp'     => $result['amount_egp'],
@@ -226,24 +227,39 @@ class SquadController extends Controller
     }
 
     /**
-     * POST /api/v1/squad/{session}/pay/verify — caller submits the SDK
-     * result. Server calls MPGS PAY, marks the row paid or failed,
-     * triggers evaluate-finalize.
+     * POST /api/v1/squad/{session}/pay/verify — the caller's card details
+     * are stored at the gateway. The server runs 3DS and the charge, like
+     * OrderController::checkout. Answers either with the bank challenge to
+     * show (requires_3ds) or with the payment result; status `paying` then
+     * means the gateway's answer is not known yet and is being checked.
      */
     public function verifyPayment(Request $request, SquadSession $session): JsonResponse
     {
         $data = $request->validate([
             'idempotency_key' => ['required', 'uuid'],
+            'browser_details' => ['nullable', 'array'],
         ]);
+        $data['browser_details'] = ($data['browser_details'] ?? []) + ['ipAddress' => $request->ip()];
         $customer = auth('api')->user();
         try {
-            $payment = $this->service->verifyPayment($customer, $session, $data);
+            $result = $this->service->verifyPayment($customer, $session, $data);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
+        }
+
+        $payment = $result['payment'];
+        if ($result['redirect_html'] !== null) {
+            return apiSuccess([
+                'requires_3ds'        => true,
+                'redirect_html'       => $result['redirect_html'],
+                'callback_url_prefix' => $this->frontendUrl(),
+                'payment'             => ['id' => $payment->id, 'status' => $payment->status],
+            ]);
         }
 
         $session->refresh()->load(['host', 'store', 'members', 'cartItems.product', 'payments']);
         return apiSuccess([
+            'requires_3ds' => false,
             'payment' => [
                 'id'             => $payment->id,
                 'status'         => $payment->status,
@@ -252,6 +268,31 @@ class SquadController extends Controller
             ],
             'session' => $this->formatSession($session),
         ]);
+    }
+
+    /**
+     * GET|POST /api/v1/payment/mastercard/squad-3ds-return/{ref} — public.
+     * The card issuer sends the member's browser here after the challenge.
+     * {ref} is the attempt's random gateway order id. Charges the share
+     * (once, however often this is called) and forwards the browser.
+     */
+    public function handle3dsReturn(Request $request, string $ref): Response
+    {
+        $recommendation = $request->input('response_gatewayRecommendation')
+            ?? $request->input('response.gatewayRecommendation');
+
+        $result = $this->service->completeChallenge($ref, is_string($recommendation) ? $recommendation : '');
+
+        $url = $this->frontendUrl() . '/squad'
+            . ($result['session_id'] !== null ? '/' . $result['session_id'] : '')
+            . '?' . ($result['error'] === null ? 'payment=success' : 'payment_error=' . urlencode($result['error']));
+        $script = json_encode($url, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
+
+        return response(
+            '<html><head></head><body><script>window.top.location.href=' . $script . '</script></body></html>',
+            200,
+            ['Content-Type' => 'text/html']
+        );
     }
 
     /**
@@ -264,7 +305,7 @@ class SquadController extends Controller
         try {
             $order = $this->service->pushNow($customer, $session);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
         return apiSuccess(['order_id' => $order->id, 'total' => $order->total]);
     }
@@ -286,13 +327,25 @@ class SquadController extends Controller
         try {
             $payment = $this->service->skipMember($customer, $session, $member);
         } catch (\DomainException $e) {
-            return apiError('SQUAD_ERROR', $e->getMessage(), 422);
+            return $this->squadError($e);
         }
 
         return apiSuccess([
             'payment_id' => $payment->id,
             'status'     => $payment->status,
         ]);
+    }
+
+    private function squadError(\DomainException $e): JsonResponse
+    {
+        return $e instanceof SquadException
+            ? apiError($e->errorCode, $e->getMessage(), $e->httpStatus)
+            : apiError('SQUAD_ERROR', $e->getMessage(), 422);
+    }
+
+    private function frontendUrl(): string
+    {
+        return rtrim((string) config('mastercard.frontend_url', 'http://localhost:3000'), '/');
     }
 
     private function authorizeAccess(SquadSession $session): void
@@ -305,12 +358,15 @@ class SquadController extends Controller
 
     private function formatSession(SquadSession $session): array
     {
+        $extras    = $session->relationLoaded('cartItems')
+            ? $this->pricing->extras($session->cartItems)
+            : [];
         $subtotal  = $session->relationLoaded('cartItems')
             ? $session->cartItems->sum(fn ($i) => $i->lineTotal())
             : 0;
 
         $payments = $session->relationLoaded('payments')
-            ? $session->payments
+            ? $session->payments->sortBy('id') // the DB may order them by status
             : collect();
 
         // Summary counts the UI uses to render the status board headline
@@ -328,15 +384,14 @@ class SquadController extends Controller
             'id'          => $session->id,
             'invite_code' => $session->invite_code,
             'status'      => $session->status,
+            'order_id'    => $session->order_id,
             'expires_at'  => $session->expires_at->toIso8601String(),
             'payment_deadline_at' => optional($session->payment_deadline_at)->toIso8601String(),
             'payment_method'      => $session->payment_method,
             'store'       => $session->relationLoaded('store') && $session->store !== null
                 ? ['id' => $session->store->id, 'name_en' => $session->store->getNameLocalized('en')]
                 : null,
-            'host'        => $session->relationLoaded('host')
-                ? ['id' => $session->host->id, 'name' => $session->host->name]
-                : null,
+            'host'        => $session->relationLoaded('host') ? $session->hostSummary() : null,
             'members'     => $session->relationLoaded('members')
                 ? $session->members->map(fn ($m) => [
                     'id'          => $m->id,
@@ -353,10 +408,16 @@ class SquadController extends Controller
                     'id'         => $i->id,
                     'product_id' => $i->product_id,
                     'name_en'    => $i->product?->getName('en') ?? '',
+                    'name_ar'    => $i->product?->getName('ar') ?? '',
                     'quantity'   => $i->quantity,
                     'unit_price' => $i->unit_price,
                     'line_total' => $i->lineTotal(),
                     'note'       => $i->note,
+                    'name'       => $i->name,
+                    'item_type'  => $i->item_type,
+                    'modifiers'  => $i->modifiers,
+                    'configuration' => $i->configuration,
+                    'extras'     => $extras[$i->id] ?? [],
                     'member_id'  => $i->squad_member_id,
                 ]),
                 'subtotal'   => $subtotal,
@@ -371,6 +432,11 @@ class SquadController extends Controller
                     'paid_at'         => optional($p->paid_at)->toIso8601String(),
                     'failed_reason'   => $p->failed_reason,
                     'idempotency_key' => $p->idempotency_key,
+                    // The last charge has no clear answer yet: wait, don't
+                    // retry. Also true for a share that timed out meanwhile.
+                    'being_checked'   => $p->isInFlight(),
+                    'refund_pending'  => $p->awaitsRefund(),
+                    'refund_failed'   => $p->refundFailed(),
                 ])->values()
                 : [],
             'payment_summary' => $summary,
