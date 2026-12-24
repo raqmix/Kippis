@@ -24,7 +24,8 @@ class SupportTicketResource extends JsonResource
             'created_at' => $this->created_at?->toIso8601String(),
             'updated_at' => $this->updated_at?->toIso8601String(),
             'replies' => $this->whenLoaded('replies', function () {
-                return $this->replies->map(function ($reply) {
+                // Internal replies are staff notes, never for the customer.
+                return $this->replies->reject(fn ($reply) => (bool) $reply->is_internal)->values()->map(function ($reply) {
                     return [
                         'id' => $reply->id,
                         'message' => $reply->message,

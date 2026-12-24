@@ -133,11 +133,12 @@ class KioskOrderController extends Controller
         // Inactive products keep their existing 400 from the repository.
         $unavailableResponse = $this->guardItemsAvailableAtStore(
             collect($items)
-                ->filter(fn ($item) => ($item['item_type'] ?? 'product') === 'product' && ! empty($item['product_id']))
-                ->map(fn ($item) => [
-                    'product_id' => (int) $item['product_id'],
-                    'name' => $item['name'] ?? null,
-                ])
+                ->map(fn ($item) => $this->availabilityLine(
+                    $item['item_type'] ?? null,
+                    $item['product_id'] ?? null,
+                    $item['configuration'] ?? null,
+                    $item['name'] ?? null
+                ))
                 ->values(),
             (int) $store->id,
             requireActive: false

@@ -18,7 +18,7 @@ use Illuminate\Validation\Rule;
  * Support tickets allow customers to submit inquiries, report issues, or request assistance. Authenticated customers can create and view their own tickets, while unauthenticated users can create tickets by providing their contact information.
  *
  * <aside class="notice">
- * When authenticated, customers automatically see only their own tickets. Unauthenticated users must provide an email to view tickets.
+ * Viewing tickets requires login, and customers see only their own tickets. Creating a ticket does not require login.
  * </aside>
  */
 class SupportTicketController extends Controller
@@ -110,15 +110,12 @@ class SupportTicketController extends Controller
     /**
      * Get list of support tickets.
      *
-     * Retrieve a paginated list of support tickets. Authenticated customers can only see their own tickets. Unauthenticated users must provide an email parameter to view tickets associated with that email.
+     * Retrieve a paginated list of the logged-in customer's own support tickets.
      *
-     * <aside class="notice">
-     * If you are authenticated, you will automatically see only your own tickets. If you are not authenticated, you must provide the `email` query parameter to view tickets for that email address.
-     * </aside>
+     * @authenticated
      *
      * @queryParam status string optional Filter tickets by status. Options: `open`, `in_progress`, `closed`. Example: open
      * @queryParam priority string optional Filter tickets by priority. Options: `low`, `medium`, `high`. Example: high
-     * @queryParam email string optional Email address to filter tickets (required if not authenticated). Example: john@example.com
      * @queryParam page int optional The page number to retrieve. Defaults to 1. Example: 1
      * @queryParam per_page int optional The number of items per page. Defaults to 15. Maximum is 100. Example: 15
      *
@@ -168,7 +165,7 @@ class SupportTicketController extends Controller
      *   "success": false,
      *   "error": {
      *     "code": "AUTHENTICATION_REQUIRED",
-     *     "message": "You must be authenticated or provide an email to view tickets."
+     *     "message": "You must be logged in to view support tickets."
      *   }
      * }
      *
@@ -199,6 +196,9 @@ class SupportTicketController extends Controller
     public function index(Request $request): JsonResponse
     {
         $customer = Auth::guard('api')->user();
+        if (! $customer) {
+            return $this->loginRequired();
+        }
 
         $request->validate([
             'status' => 'nullable|in:open,in_progress,closed',
@@ -207,29 +207,7 @@ class SupportTicketController extends Controller
             'per_page' => 'nullable|integer|min:1|max:100',
         ]);
 
-        $query = SupportTicket::query();
-
-        // If customer is authenticated, only show their tickets
-        if ($customer) {
-            $query->where('customer_id', $customer->id);
-        } else {
-            // If not authenticated, require email filter
-            if (!$request->has('email')) {
-                return response()->json([
-                    'success' => false,
-                    'error' => [
-                        'code' => 'AUTHENTICATION_REQUIRED',
-                        'message' => 'You must be authenticated or provide an email to view tickets.',
-                    ],
-                ], 401);
-            }
-
-            $request->validate([
-                'email' => 'required|email',
-            ]);
-
-            $query->where('email', $request->input('email'));
-        }
+        $query = SupportTicket::query()->where('customer_id', $customer->id);
 
         if ($request->has('status')) {
             $query->where('status', $request->input('status'));
@@ -265,11 +243,9 @@ class SupportTicketController extends Controller
     /**
      * Get a single support ticket.
      *
-     * Retrieve detailed information about a specific support ticket, including all replies. Authenticated customers can only view their own tickets.
+     * Retrieve detailed information about a specific support ticket, including its replies. Customers can only view their own tickets.
      *
-     * <aside class="notice">
-     * If you are authenticated, you can only view tickets that belong to your account. If you are not authenticated, you cannot view individual tickets (use the list endpoint with email filter instead).
-     * </aside>
+     * @authenticated
      *
      * @urlParam id int required The ticket ID. Example: 1
      *
@@ -299,6 +275,14 @@ class SupportTicketController extends Controller
      *   }
      * }
      *
+     * @response 401 {
+     *   "success": false,
+     *   "error": {
+     *     "code": "AUTHENTICATION_REQUIRED",
+     *     "message": "You must be logged in to view support tickets."
+     *   }
+     * }
+     *
      * @response 404 {
      *   "success": false,
      *   "error": {
@@ -320,7 +304,7 @@ class SupportTicketController extends Controller
      * @responseField data.replies array Array of ticket replies.
      * @responseField data.replies.*.id int The reply ID.
      * @responseField data.replies.*.message string The reply message.
-     * @responseField data.replies.*.is_internal boolean Whether the reply is internal (not visible to customer).
+     * @responseField data.replies.*.is_internal boolean Always false: internal staff replies are not returned.
      * @responseField data.replies.*.created_at string Reply creation timestamp (ISO 8601 format).
      * @responseField data.replies.*.admin object|null Admin who created the reply, or null if customer reply.
      * @responseField data.replies.*.admin.id int Admin ID.
@@ -330,13 +314,13 @@ class SupportTicketController extends Controller
     {
         $customer = Auth::guard('api')->user();
 
-        $query = SupportTicket::with('replies');
-
-        if ($customer) {
-            $query->where('customer_id', $customer->id);
+        if (! $customer) {
+            return $this->loginRequired();
         }
 
-        $ticket = $query->find($id);
+        $ticket = SupportTicket::with('replies')
+            ->where('customer_id', $customer->id)
+            ->find($id);
 
         if (!$ticket) {
             return response()->json([
@@ -353,5 +337,15 @@ class SupportTicketController extends Controller
             'data' => new SupportTicketResource($ticket),
         ]);
     }
-}
 
+    private function loginRequired(): JsonResponse
+    {
+        return response()->json([
+            'success' => false,
+            'error' => [
+                'code' => 'AUTHENTICATION_REQUIRED',
+                'message' => 'You must be logged in to view support tickets.',
+            ],
+        ], 401);
+    }
+}

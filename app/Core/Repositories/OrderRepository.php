@@ -150,6 +150,7 @@ class OrderRepository
                         'price' => $item->price,
                         'modifiers' => $item->modifiers_snapshot,
                         'configuration' => $item->configuration,
+                        'note' => $item->note,
                     ];
                 })->toArray(),
                 'modifiers_snapshot' => $cart->items->pluck('modifiers_snapshot')->toArray(),

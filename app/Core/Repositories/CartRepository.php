@@ -111,7 +111,7 @@ class CartRepository
      * Unified add item API. Accepts payload with item_type and configuration. Price must be provided
      * or computed by caller (e.g., MixPriceCalculator) before calling this method.
      *
-     * If an identical item exists (same product_id, item_type, and configuration), the quantity
+     * If an identical item exists (same product_id, item_type, configuration and note), the quantity
      * will be incremented instead of creating a duplicate.
      *
      * $payload keys: item_type, ref_id, name, price, quantity, configuration (array), note (string)
@@ -125,7 +125,7 @@ class CartRepository
             $quantity = $payload['quantity'] ?? 1;
 
             // Check if an identical item already exists in the cart
-            $existingItem = $this->findExistingCartItem($cart, $productId, $itemType, $configuration);
+            $existingItem = $this->findExistingCartItem($cart, $productId, $itemType, $configuration, $payload['note'] ?? null);
 
             if ($existingItem) {
                 // Update quantity of existing item
@@ -159,14 +159,16 @@ class CartRepository
      * - product_id (for products)
      * - item_type
      * - configuration (including addons)
+     * - note (no note and an empty note are the same)
      *
      * @param Cart $cart
      * @param int|null $productId
      * @param string $itemType
      * @param array|null $configuration
+     * @param string|null $note
      * @return CartItem|null
      */
-    private function findExistingCartItem(Cart $cart, ?int $productId, string $itemType, ?array $configuration): ?CartItem
+    private function findExistingCartItem(Cart $cart, ?int $productId, string $itemType, ?array $configuration, ?string $note = null): ?CartItem
     {
         $query = $cart->items()
             ->where('item_type', $itemType);
@@ -175,19 +177,21 @@ class CartRepository
             $query->where('product_id', $productId);
         }
 
+        $sameNote = fn (CartItem $item): bool => trim((string) $item->note) === trim((string) $note);
+
         // Fast path: null configuration → SQL NULL check, no PHP scan needed
         $normalized = $this->normalizeConfiguration($configuration);
         if ($normalized === null) {
-            return $query->whereNull('configuration')->first();
+            return $query->whereNull('configuration')->get()->first($sameNote);
         }
 
         // Non-null: select only the columns needed for comparison + quantity update
         $candidates = $query->whereNotNull('configuration')
-            ->select(['id', 'quantity', 'item_type', 'configuration'])
+            ->select(['id', 'quantity', 'item_type', 'configuration', 'note'])
             ->get();
 
         foreach ($candidates as $item) {
-            if ($this->configurationsMatch($item->configuration, $configuration)) {
+            if ($sameNote($item) && $this->configurationsMatch($item->configuration, $configuration)) {
                 return $item;
             }
         }

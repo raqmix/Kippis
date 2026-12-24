@@ -3,7 +3,9 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Core\Enums\OrderStatus;
+use App\Core\Models\FoodicsModifierOption;
 use App\Core\Models\PaymentMethod;
+use App\Core\Models\Store;
 use App\Core\Repositories\CartRepository;
 use App\Core\Repositories\OrderRepository;
 use App\Http\Controllers\Controller;
@@ -11,6 +13,7 @@ use App\Http\Resources\Api\V1\OrderResource;
 use App\Services\CartService;
 use App\Services\MastercardPaymentService;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -136,7 +139,10 @@ class OrderController extends Controller
         // cart screen already disables the button, but this is the source
         // of truth in case the branch hours changed between the time the
         // user opened the cart and the time they tapped Pay.
-        $store = $cart->store;
+        // The order goes to the requested branch, which may differ from the
+        // one the cart was started at, so that is the branch to check.
+        $checkoutStoreId = (int) ($request->input('store_id') ?? $cart->store_id);
+        $store = Store::find($checkoutStoreId);
         if ($store && ! $store->isOpenNow()) {
             return apiError(
                 'BRANCH_CLOSED',
@@ -150,14 +156,14 @@ class OrderController extends Controller
         // by the catalog sync) or that aren't on its menu at all. The app
         // hides them, but a cart built before the switch-off, or against a
         // different branch, must not reach the counter.
-        $checkoutStoreId = (int) ($request->input('store_id') ?? $cart->store_id);
         $unavailableResponse = $this->guardItemsAvailableAtStore(
             $cart->items
-                ->filter(fn ($item) => ($item->item_type ?? 'product') === 'product' && $item->product_id)
-                ->map(fn ($item) => [
-                    'product_id' => (int) $item->product_id,
-                    'name' => $item->name ?? $item->product?->getName(app()->getLocale()),
-                ])
+                ->map(fn ($item) => $this->availabilityLine(
+                    $item->item_type,
+                    $item->product_id,
+                    $item->configuration,
+                    $item->name ?? $item->product?->getName(app()->getLocale())
+                ))
                 ->values(),
             $checkoutStoreId
         );
@@ -322,8 +328,31 @@ class OrderController extends Controller
      */
     public function handle3dsReturn(Request $request, string $ref): \Symfony\Component\HttpFoundation\Response
     {
+        // The browser can post the same return twice (double submit, reload).
+        // One at a time: the second waits, then lands on the first one's
+        // order. The lock outlives the gateway's 30s timeout.
+        try {
+            return Cache::lock('mpgs_3ds_return_' . $ref, 120)
+                ->block(45, fn () => $this->complete3dsReturn($request, $ref));
+        } catch (LockTimeoutException) {
+            Log::error('3DS_RETURN_LOCK_TIMEOUT', ['gateway_order_id' => $ref]);
+            $frontendUrl = rtrim(config('mastercard.frontend_url', 'http://localhost:3000'), '/');
+            $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=order_failed', ENT_QUOTES, 'UTF-8');
+            return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
+        }
+    }
+
+    private function complete3dsReturn(Request $request, string $ref): \Symfony\Component\HttpFoundation\Response
+    {
         $frontendUrl = rtrim(config('mastercard.frontend_url', 'http://localhost:3000'), '/');
-        $pending     = Cache::get('mpgs_pending_' . $ref);
+
+        // Already completed by an earlier return: same order, no new charge.
+        if ($doneOrderId = Cache::get('mpgs_done_' . $ref)) {
+            $url = htmlspecialchars($frontendUrl . '/orders/' . $doneOrderId . '?success=true', ENT_QUOTES, 'UTF-8');
+            return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
+        }
+
+        $pending = Cache::get('mpgs_pending_' . $ref);
 
         if (!$pending) {
             $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=session_expired', ENT_QUOTES, 'UTF-8');
@@ -406,6 +435,7 @@ class OrderController extends Controller
             $pending['store_id'],
             $pending['gateway_order_id']
         );
+        Cache::put('mpgs_done_' . $ref, $order->id, now()->addMinutes(30));
 
         $this->cartRepository->abandon($cart);
         Cache::forget('mpgs_pending_' . $ref);
@@ -812,12 +842,21 @@ class OrderController extends Controller
                     $addons = array_filter($addons); // Remove nulls
                 }
 
+                // Paid extras picked from Foodics. Options switched off since
+                // the order are dropped, as they are not charged for either.
+                $foodicsOptionIds = array_map('intval', (array) ($item['configuration']['foodics_option_ids'] ?? []));
+                if ($foodicsOptionIds) {
+                    $activeIds = FoodicsModifierOption::whereIn('id', $foodicsOptionIds)->where('is_active', true)->pluck('id')->all();
+                    $foodicsOptionIds = array_values(array_intersect($foodicsOptionIds, $activeIds));
+                }
+
                 $this->cartService->addProductToCart(
                     $cart,
                     $product,
                     $item['quantity'],
                     $addons,
-                    $item['note'] ?? null
+                    $item['note'] ?? null,
+                    $foodicsOptionIds
                 );
                 $itemsAdded++;
             } elseif (in_array($itemType, ['mix', 'creator_mix'])) {
