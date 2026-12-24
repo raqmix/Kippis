@@ -435,4 +435,25 @@ class AppOfferTest extends TestCase
         $this->getJson('/api/v1/app-config')->assertOk()
             ->assertJsonPath('data.app_offer.label_en', '30% off every order in the app');
     }
+
+    public function test_banner_is_off_for_a_customer_who_already_ordered(): void
+    {
+        $enabled = fn () => $this->getJson('/api/v1/app-config')->assertOk()->json('data.app_offer.enabled');
+
+        $this->assertTrue($enabled(), 'guest');
+        $this->actingAs($this->customer, 'api');
+        $this->assertTrue($enabled(), 'new customer');
+
+        Order::factory()->create(['customer_id' => $this->customer->id, 'status' => 'completed']);
+        $this->assertFalse($enabled(), 'returning customer');
+
+        Setting::set('app_offer.first_order_only', false, 'boolean', 'app_offer');
+        $this->assertTrue($enabled(), 'offer on every order');
+    }
+
+    public function test_app_config_still_answers_with_a_bad_token(): void
+    {
+        $this->withHeader('Authorization', 'Bearer not.a.token')->getJson('/api/v1/app-config')
+            ->assertOk()->assertJsonPath('data.app_offer.enabled', true);
+    }
 }

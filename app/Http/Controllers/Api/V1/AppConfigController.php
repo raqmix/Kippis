@@ -9,6 +9,8 @@ use Illuminate\Http\JsonResponse;
 
 /**
  * GET /api/v1/app-config (public). Switches the mobile app reads on launch.
+ * With a customer token, app_offer.enabled is false once that customer can no
+ * longer get the offer (first order used), so the app hides its banner.
  */
 class AppConfigController extends Controller
 {
@@ -18,7 +20,7 @@ class AppConfigController extends Controller
 
         return apiSuccess([
             'app_offer' => [
-                'enabled'  => $offer['enabled'],
+                'enabled'  => $appOffer->openTo(auth('api')->id()),
                 'percent'  => $offer['percent'],
                 'label_en' => $offer['label_en'],
                 'label_ar' => $offer['label_ar'],
