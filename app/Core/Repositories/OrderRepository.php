@@ -523,15 +523,22 @@ class OrderRepository
     }
 
     /**
-     * Generate a unique 4-digit pickup code.
+     * Generate a pickup code no order ever had.
+     *
+     * orders.pickup_code is unique in the database, finished and deleted
+     * orders included. A reused code fails the insert, and for a card
+     * payment that is after the customer was charged. When four digits get
+     * crowded the code grows to five, then six.
      *
      * @return string
      */
     public function generatePickupCode(): string
     {
+        $tries = 0;
         do {
-            $code = str_pad((string) random_int(0, 9999), 4, '0', STR_PAD_LEFT);
-        } while (Order::where('pickup_code', $code)->whereIn('status', ['received', 'mixing', 'ready'])->exists());
+            $digits = min(6, 4 + intdiv($tries++, 20));
+            $code = str_pad((string) random_int(0, 10 ** $digits - 1), $digits, '0', STR_PAD_LEFT);
+        } while (Order::withTrashed()->where('pickup_code', $code)->exists());
 
         return $code;
     }

@@ -312,10 +312,6 @@ class OrderBuilder extends Page
 
     protected function generatePickupCode(): string
     {
-        do {
-            $code = str_pad((string) random_int(0, 9999), 4, '0', STR_PAD_LEFT);
-        } while (Order::where('pickup_code', $code)->exists());
-
-        return $code;
+        return app(\App\Core\Repositories\OrderRepository::class)->generatePickupCode();
     }
 }
