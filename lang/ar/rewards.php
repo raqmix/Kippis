@@ -26,6 +26,7 @@ return [
         'app_offer' => 'خصم التطبيق',
         'app_offer_help' => 'خصم على الطلبات من تطبيق الموبايل. يطبَّق الأكبر بين هذا الخصم وكود الخصم.',
         'app_offer_enabled' => 'مفعّل',
+        'app_offer_first_order_only' => 'أول طلب فقط (مرة واحدة لكل عميل)',
         'app_offer_percent' => 'نسبة الخصم',
         'app_offer_label_en' => 'نص البانر (إنجليزي، اختياري)',
         'app_offer_label_ar' => 'نص البانر (عربي، اختياري)',

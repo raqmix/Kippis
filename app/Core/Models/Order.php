@@ -165,5 +165,15 @@ class Order extends Model
     {
         return $query->where('status', $status);
     }
-}
 
+    /**
+     * Has this customer placed an order before? Cancelled and unpaid orders
+     * don't count: no sale happened. Decides every "first order" offer.
+     */
+    public static function customerHasOrdered(int $customerId): bool
+    {
+        return static::where('customer_id', $customerId)
+            ->whereNotIn('status', ['cancelled', 'pending_payment'])
+            ->exists();
+    }
+}

@@ -108,7 +108,8 @@ class Cart extends Model
      *      linked product price; free_item reward: most expensive
      *      qualifying line, capped). Capped at the subtotal.
      *   2) app discount = app_offer.percent x (subtotal - gift), only for
-     *      carts on an app platform (app_offer.platforms).
+     *      carts on an app platform (app_offer.platforms) and, unless
+     *      app_offer.first_order_only is off, only on the first order.
      *      The cup card (KIP-36) adds a discount on ONE cup inside this
      *      candidate (cup_card_discount, not part of app_discount).
      *   3) promotions (engine: auto-apply + explicit code), capped at
@@ -175,7 +176,7 @@ class Cart extends Model
         // (plan() only applies the card when it beats the flat %), so the
         // flat % never stacks on it. See CupCardService.
         $appOffer = app(\App\Services\AppOffer\AppOffer::class);
-        $appEligible = $appOffer->appliesTo($this->platform);
+        $appEligible = $appOffer->appliesTo($this->platform, $this->customer_id);
         $cupPlan = app(\App\Services\CupCard\CupCardService::class)
             ->plan($this, $base, $appEligible ? $appOffer->percent() : 0.0);
         $cardCandidate = $cupPlan['discount'];
