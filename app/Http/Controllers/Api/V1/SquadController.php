@@ -162,12 +162,12 @@ class SquadController extends Controller
         // must not start split-pay.
         $items = $session->cartItems()->with('product')->get();
         $unavailableResponse = $this->guardItemsAvailableAtStore(
-            $items->filter(fn (SquadCartItem $item) => $item->product_id)
-                ->map(fn (SquadCartItem $item) => [
-                    'product_id' => (int) $item->product_id,
-                    'name' => $item->product?->getName(app()->getLocale()),
-                ])
-                ->values(),
+            $items->map(fn (SquadCartItem $item) => $this->availabilityLine(
+                $item->item_type,
+                $item->product_id,
+                $item->configuration,
+                $item->name ?? $item->product?->getName(app()->getLocale())
+            ))->values(),
             // Finalize sends the order to the session's store once it is set.
             (int) ($session->store_id ?? $store->id)
         );
@@ -366,7 +366,7 @@ class SquadController extends Controller
             : 0;
 
         $payments = $session->relationLoaded('payments')
-            ? $session->payments
+            ? $session->payments->sortBy('id') // the DB may order them by status
             : collect();
 
         // Summary counts the UI uses to render the status board headline
@@ -391,9 +391,7 @@ class SquadController extends Controller
             'store'       => $session->relationLoaded('store') && $session->store !== null
                 ? ['id' => $session->store->id, 'name_en' => $session->store->getNameLocalized('en')]
                 : null,
-            'host'        => $session->relationLoaded('host')
-                ? ['id' => $session->host->id, 'name' => $session->host->name]
-                : null,
+            'host'        => $session->relationLoaded('host') ? $session->hostSummary() : null,
             'members'     => $session->relationLoaded('members')
                 ? $session->members->map(fn ($m) => [
                     'id'          => $m->id,
@@ -410,6 +408,7 @@ class SquadController extends Controller
                     'id'         => $i->id,
                     'product_id' => $i->product_id,
                     'name_en'    => $i->product?->getName('en') ?? '',
+                    'name_ar'    => $i->product?->getName('ar') ?? '',
                     'quantity'   => $i->quantity,
                     'unit_price' => $i->unit_price,
                     'line_total' => $i->lineTotal(),
@@ -433,9 +432,11 @@ class SquadController extends Controller
                     'paid_at'         => optional($p->paid_at)->toIso8601String(),
                     'failed_reason'   => $p->failed_reason,
                     'idempotency_key' => $p->idempotency_key,
-                    // The last charge has no clear answer yet: wait, don't retry.
-                    'being_checked'   => $p->status === SquadPayment::STATUS_PAYING && $p->isInFlight(),
+                    // The last charge has no clear answer yet: wait, don't
+                    // retry. Also true for a share that timed out meanwhile.
+                    'being_checked'   => $p->isInFlight(),
                     'refund_pending'  => $p->awaitsRefund(),
+                    'refund_failed'   => $p->refundFailed(),
                 ])->values()
                 : [],
             'payment_summary' => $summary,
