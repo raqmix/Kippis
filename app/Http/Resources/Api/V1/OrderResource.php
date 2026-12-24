@@ -4,6 +4,7 @@ namespace App\Http\Resources\Api\V1;
 
 use App\Core\Enums\OrderStatus;
 use App\Core\Models\Product;
+use App\Http\Resources\Api\V1\Support\FoodicsOptionList;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -45,7 +46,7 @@ class OrderResource extends JsonResource
                     'code' => $this->paymentMethod->code,
                 ];
             }),
-            'items' => $this->itemsWithProductImages(),
+            'items' => $this->itemsWithProductImages($request),
             'modifiers' => $this->modifiers_snapshot,
             'promo_code' => $this->when($this->relationLoaded('promoCode') && $this->promoCode, function () {
                 return [
@@ -71,11 +72,12 @@ class OrderResource extends JsonResource
     }
 
     /**
-     * Items snapshot with product image filled when snapshot image is null.
+     * Items snapshot with product image filled when snapshot image is null,
+     * and the names of the chosen Foodics options.
      *
      * @return array
      */
-    protected function itemsWithProductImages(): array
+    protected function itemsWithProductImages(Request $request): array
     {
         $items = $this->items_snapshot ?? [];
         $productIds = collect($items)->filter(fn ($i) => empty($i['image']) && !empty($i['product_id']))->pluck('product_id')->unique()->values()->all();
@@ -86,10 +88,13 @@ class OrderResource extends JsonResource
                 $imageMap[$p->id] = $p->image ? (str_starts_with($p->image, 'http') ? $p->image : asset('storage/' . $p->image)) : null;
             }
         }
-        return array_map(function ($item) use ($imageMap) {
+        FoodicsOptionList::prime($request, array_column($items, 'configuration'));
+
+        return array_map(function ($item) use ($imageMap, $request) {
             if (empty($item['image']) && !empty($item['product_id']) && isset($imageMap[$item['product_id']])) {
                 $item['image'] = $imageMap[$item['product_id']];
             }
+            $item['foodics_options'] = FoodicsOptionList::for($request, $item['configuration'] ?? null);
             return $item;
         }, $items);
     }

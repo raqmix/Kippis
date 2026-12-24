@@ -2,6 +2,7 @@
 
 namespace App\Http\Resources\Api\V1;
 
+use App\Http\Resources\Api\V1\Support\FoodicsOptionList;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -14,6 +15,11 @@ class CartResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
+        // One query for every line's option names.
+        if ($this->relationLoaded('items')) {
+            FoodicsOptionList::prime($request, $this->items->pluck('configuration'));
+        }
+
         return [
             'id' => $this->id,
             'items' => CartItemResource::collection($this->whenLoaded('items')),

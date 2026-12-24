@@ -10,6 +10,7 @@ use App\Core\Repositories\CartRepository;
 use App\Core\Repositories\OrderRepository;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\OrderResource;
+use App\Http\Resources\Api\V1\Support\FoodicsOptionList;
 use App\Services\CartService;
 use App\Services\MastercardPaymentService;
 use Barryvdh\DomPDF\Facade\Pdf;
@@ -500,6 +501,10 @@ class OrderController extends Controller
 
         $perPage = min($request->query('per_page', 15), 100);
         $orders = $this->orderRepository->getPaginatedForCustomer($customer->id, $filters, $perPage);
+
+        // One query for the option names of every order on the page.
+        FoodicsOptionList::prime($request, collect($orders->items())
+            ->flatMap(fn ($order) => array_column($order->items_snapshot ?? [], 'configuration')));
 
         return apiSuccess(
             OrderResource::collection($orders),
