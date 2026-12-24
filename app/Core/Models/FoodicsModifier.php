@@ -2,6 +2,7 @@
 
 namespace App\Core\Models;
 
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
@@ -40,6 +41,23 @@ class FoodicsModifier extends Model
     public function activeOptions(): HasMany
     {
         return $this->options()->where('is_active', true);
+    }
+
+    /**
+     * The active options Foodics accepts for the product this group was loaded
+     * from. Foodics refuses the whole order if it contains an excluded one.
+     */
+    public function sellableOptions(): Collection
+    {
+        return $this->activeOptions->whereNotIn('foodics_id', $this->excludedFoodicsIds())->values();
+    }
+
+    /** @return string[] Foodics ids switched off for the product this group was loaded from */
+    public function excludedFoodicsIds(): array
+    {
+        $ids = $this->pivot?->excluded_option_ids;
+
+        return array_values((array) (is_string($ids) ? json_decode($ids, true) : $ids));
     }
 
     public function products(): BelongsToMany
