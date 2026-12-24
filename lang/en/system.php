@@ -296,6 +296,7 @@ return [
 
     // Modifiers
     'modifier' => 'Modifier',
+    'special_instructions' => 'Special instructions',
     'modifiers' => 'Modifiers',
     'modifier_information' => 'Modifier Information',
     'type' => 'Type',
