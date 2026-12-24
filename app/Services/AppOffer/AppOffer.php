@@ -63,8 +63,13 @@ class AppOffer
      */
     public function appliesTo(?string $platform, ?int $customerId): bool
     {
+        return $this->isAppPlatform($platform) && $this->openTo($customerId);
+    }
+
+    /** Can this customer (null = guest) still get the discount? */
+    public function openTo(?int $customerId): bool
+    {
         return $this->enabled()
-            && $this->isAppPlatform($platform)
             && (! $this->firstOrderOnly() || $customerId === null || ! Order::customerHasOrdered($customerId));
     }
 
