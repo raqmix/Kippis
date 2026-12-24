@@ -4,31 +4,68 @@ namespace App\Services;
 
 use App\Core\Models\Customer;
 use App\Core\Models\Order;
+use App\Core\Models\PaymentMethod;
 use App\Core\Models\Product;
 use App\Core\Models\SquadCartItem;
 use App\Core\Models\SquadMember;
 use App\Core\Models\SquadPayment;
 use App\Core\Models\SquadSession;
 use App\Core\Models\Store;
+use App\Core\Repositories\OrderRepository;
 use App\Events\OrderCreated;
 use App\Events\SquadCheckoutInitiated;
 use App\Events\SquadEvent;
+use App\Exceptions\AppOnlyProductException;
+use App\Exceptions\SquadException;
 use App\Jobs\FinalizeSquadOrderJob;
+use App\Jobs\PushOrderToFoodics;
+use App\Services\Squad\SquadPaymentRefunder;
+use App\Services\Squad\SquadPricing;
+use App\Support\ClientPlatform;
 use App\Support\Money;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
+/**
+ * Group ordering where every member pays their own share by card.
+ *
+ * Money rules that the code below relies on:
+ *  - Every change to a session or a share happens in a DB transaction that
+ *    first locks the squad_sessions row (see locked()), so checkout, pay,
+ *    skip, push-now, cancel and finalize run one after the other.
+ *  - Gateway calls, events and broadcasts happen outside that lock.
+ *  - A share is charged only by the request that moved its row to
+ *    "charging", and once per gateway order.
+ *  - A PAY without a clear answer is "unknown": the member cannot try
+ *    again and the squad cannot close until the gateway has been asked.
+ */
 class SquadOrderService
 {
     private const MAX_MEMBERS = 10;
     private const SESSION_TTL_MINUTES = 30;
-    private const PAYMENT_WINDOW_MINUTES = 5;
+    private const PAYMENT_WINDOW_MINUTES = 10;
 
-    public function __construct(private MastercardPaymentService $mastercard)
-    {
+    /** A charge still "running" after this long lost its request (PAY times out at 30s). */
+    private const STALE_CHARGE_SECONDS = 90;
+    /** Believe "not paid" from the gateway only when the PAY had time to arrive. */
+    private const LOOKUP_TRUST_SECONDS = 60;
+    /** After the deadline, how long an unknown charge can hold up the others. */
+    private const UNKNOWN_GRACE_MINUTES = 10;
+    /** An authentication still "running" after this long lost its request. */
+    private const STALE_AUTHENTICATION_SECONDS = 150;
+
+    private const COLLECTING = ['awaiting_payments', 'partially_paid'];
+
+    public function __construct(
+        private MastercardPaymentService $mastercard,
+        private SquadPricing $pricing,
+        private SquadPaymentRefunder $refunder,
+        private OrderRepository $orders,
+    ) {
     }
 
     /**
@@ -57,135 +94,176 @@ class SquadOrderService
 
     public function joinSession(Customer $customer, string $inviteCode): SquadMember
     {
-        $session = SquadSession::where('invite_code', $inviteCode)
-            ->where('status', 'open')
-            ->first();
-
-        if (! $session) {
+        $found = SquadSession::where('invite_code', $inviteCode)->first();
+        if (! $found) {
             throw new \DomainException('Session not found or is no longer open.');
         }
 
-        if ($session->isExpired()) {
-            throw new \DomainException('This squad session has expired.');
-        }
+        $member = $this->locked($found, function (SquadSession $session) use ($customer) {
+            if ($session->status !== 'open') {
+                throw new \DomainException('Session not found or is no longer open.');
+            }
+            if ($session->isExpired()) {
+                throw new \DomainException('This squad session has expired.');
+            }
+            if ($session->members()->count() >= self::MAX_MEMBERS) {
+                throw new \DomainException('This squad is full (max ' . self::MAX_MEMBERS . ' members).');
+            }
+            if ($session->members()->where('customer_id', $customer->id)->exists()) {
+                throw new \DomainException('You are already in this squad.');
+            }
 
-        if ($session->members()->count() >= self::MAX_MEMBERS) {
-            throw new \DomainException('This squad is full (max ' . self::MAX_MEMBERS . ' members).');
-        }
+            return SquadMember::create([
+                'squad_session_id' => $session->id,
+                'customer_id'      => $customer->id,
+                'nickname'         => $customer->name,
+                'joined_at'        => now(),
+                'is_host'          => false,
+            ]);
+        });
 
-        if ($session->members()->where('customer_id', $customer->id)->exists()) {
-            throw new \DomainException('You are already in this squad.');
-        }
-
-        $member = SquadMember::create([
-            'squad_session_id' => $session->id,
-            'customer_id'      => $customer->id,
-            'nickname'         => $customer->name,
-            'joined_at'        => now(),
-            'is_host'          => false,
-        ]);
-
-        broadcast(new SquadEvent($session->id, 'SquadMemberJoined', [
+        $this->notify($found->id, 'SquadMemberJoined', [
             'member_id'  => $member->id,
             'nickname'   => $member->nickname,
             'joined_at'  => $member->joined_at->toIso8601String(),
-        ]));
+        ]);
 
         return $member;
     }
 
+    /**
+     * A member leaves with their items. Not once checkout has started:
+     * deleting a member also deletes their payment row.
+     */
+    public function leaveSession(SquadMember $member): void
+    {
+        $this->locked($member->session, function (SquadSession $session) use ($member) {
+            if ($session->isAwaitingPayments()) {
+                throw new \DomainException('You cannot leave while payments are being collected.');
+            }
+            if (! in_array($session->status, ['open', 'locked'], true)) {
+                throw new \DomainException('This squad is already closed.');
+            }
+
+            $session->cartItems()->where('squad_member_id', $member->id)->delete();
+            $member->delete();
+        });
+    }
+
     public function addItem(SquadMember $member, array $dto): SquadCartItem
     {
-        $session = $member->session;
-
-        if ($session->status !== 'open') {
-            throw new \DomainException('Cart is locked or session is closed.');
-        }
-
-        if ($session->isExpired()) {
-            throw new \DomainException('This squad session has expired.');
-        }
-
         $product = Product::findOrFail($dto['product_id']);
 
         // Secret-menu products can only be ordered from the mobile app.
         if (! $product->isVisibleOnPlatform()) {
-            throw new \DomainException((new \App\Exceptions\AppOnlyProductException())->getMessage());
+            throw new \DomainException((new AppOnlyProductException())->getMessage());
         }
 
-        $unitPrice = Money::toPiasters((float) $product->base_price);
+        $line = $this->priced(fn () => $this->pricing->price($dto));
 
-        $item = SquadCartItem::create([
-            'squad_session_id' => $session->id,
-            'squad_member_id'  => $member->id,
-            'product_id'       => $product->id,
-            'product_kind'     => $dto['product_kind'] ?? 'standard',
-            'quantity'         => $dto['quantity'] ?? 1,
-            'modifiers'        => $dto['modifiers'] ?? null,
-            'note'             => $dto['note'] ?? null,
-            'unit_price'       => $unitPrice,
-        ]);
+        $item = $this->locked($member->session, function (SquadSession $session) use ($member, $dto, $line) {
+            if ($session->status !== 'open') {
+                throw new \DomainException('Cart is locked or session is closed.');
+            }
+            if ($session->isExpired()) {
+                throw new \DomainException('This squad session has expired.');
+            }
 
-        // Reset TTL on activity
-        $session->update(['expires_at' => now()->addMinutes(self::SESSION_TTL_MINUTES)]);
+            $item = SquadCartItem::create($line + [
+                'squad_session_id' => $session->id,
+                'squad_member_id'  => $member->id,
+                'quantity'         => $dto['quantity'] ?? 1,
+                'modifiers'        => $dto['modifiers'] ?? null,
+                'note'             => $dto['note'] ?? null,
+            ]);
 
-        broadcast(new SquadEvent($session->id, 'SquadCartUpdated', $this->cartPayload($session)));
+            // Reset TTL on activity
+            $session->update(['expires_at' => now()->addMinutes(self::SESSION_TTL_MINUTES)]);
+
+            return $item;
+        });
+
+        $this->notifyCart($member->squad_session_id);
 
         return $item;
     }
 
     public function updateItem(SquadMember $member, SquadCartItem $item, array $dto): SquadCartItem
     {
+        $this->guardItemInSession($member, $item);
         if ($item->squad_member_id !== $member->id) {
             throw new \DomainException('You can only edit your own items.');
         }
 
-        $session = $member->session;
-        if ($session->status !== 'open') {
-            throw new \DomainException('Cart is locked.');
-        }
+        // New extras replace the old ones and are priced again.
+        $changesExtras = array_intersect_key(
+            array_filter($dto, fn ($v) => $v !== null),
+            array_flip(['addons', 'configuration', 'foodics_option_ids', 'modifiers'])
+        );
+        $line = $this->priced(fn () => $changesExtras === []
+            ? $this->pricing->reprice($item)
+            : $this->pricing->price($changesExtras + [
+                'product_id' => $item->product_id,
+                'item_type'  => $item->item_type,
+                'ref_id'     => $item->ref_id,
+                'name'       => $item->name,
+            ]));
 
-        $item->update(array_filter([
-            'quantity'  => $dto['quantity'] ?? $item->quantity,
-            'modifiers' => $dto['modifiers'] ?? $item->modifiers,
-            'note'      => $dto['note'] ?? $item->note,
-        ], fn ($v) => $v !== null));
+        $this->locked($member->session, function (SquadSession $session) use ($item, $dto, $line) {
+            if ($session->status !== 'open') {
+                throw new \DomainException('Cart is locked.');
+            }
 
-        broadcast(new SquadEvent($session->id, 'SquadCartUpdated', $this->cartPayload($session)));
+            $item->update($line + [
+                'quantity'  => $dto['quantity'] ?? $item->quantity,
+                'modifiers' => $dto['modifiers'] ?? $item->modifiers,
+                'note'      => array_key_exists('note', $dto) ? $dto['note'] : $item->note,
+            ]);
+        });
+
+        $this->notifyCart($member->squad_session_id);
 
         return $item->fresh();
     }
 
     public function removeItem(SquadMember $member, SquadCartItem $item): void
     {
+        $this->guardItemInSession($member, $item);
         // Host can remove any item; others only their own
         if (! $member->is_host && $item->squad_member_id !== $member->id) {
             throw new \DomainException('You can only remove your own items.');
         }
 
-        $sessionId = $item->squad_session_id;
-        $item->delete();
-        $session = SquadSession::find($sessionId);
+        $this->locked($member->session, function (SquadSession $session) use ($item) {
+            if (! in_array($session->status, ['open', 'locked'], true)) {
+                throw new \DomainException('Checkout has started, items can no longer be removed.');
+            }
+            $item->delete();
+        });
 
-        if ($session) {
-            broadcast(new SquadEvent($session->id, 'SquadCartUpdated', $this->cartPayload($session)));
-        }
+        $this->notifyCart($member->squad_session_id);
     }
 
     public function lockSession(Customer $host, SquadSession $session): void
     {
         $this->guardIsHost($host, $session);
 
-        if ($session->cartItems()->count() === 0) {
-            throw new \DomainException('Cart is empty.');
-        }
+        $locked = $this->locked($session, function (SquadSession $session) {
+            if (! in_array($session->status, ['open', 'locked'], true)) {
+                throw new \DomainException('This squad can no longer be locked.');
+            }
+            if ($session->cartItems()->count() === 0) {
+                throw new \DomainException('Cart is empty.');
+            }
+            $session->update(['status' => 'locked', 'locked_at' => now()]);
 
-        $session->update(['status' => 'locked', 'locked_at' => now()]);
+            return $session;
+        });
 
-        broadcast(new SquadEvent($session->id, 'SquadLocked', [
-            'locked_at'  => $session->locked_at->toIso8601String(),
+        $this->notify($session->id, 'SquadLocked', [
+            'locked_at'  => $locked->locked_at->toIso8601String(),
             'locked_by'  => $host->name,
-        ]));
+        ]);
     }
 
     // -----------------------------------------------------------------------
@@ -193,52 +271,67 @@ class SquadOrderService
     // -----------------------------------------------------------------------
 
     /**
-     * Host opens checkout: locks the cart, builds per-member shares,
-     * inserts a SquadPayment row per member with a SHARED gateway_order_id
-     * (one Order on Foodics per squad), transitions the session to
-     * `awaiting_payments`, and dispatches the deadline job + FCM fan-out.
+     * Host opens checkout: prices every line again, creates one payment row
+     * per member with items, moves the session to `awaiting_payments` and
+     * tells the members.
      *
-     * The host's own share is created the same way — they're prompted to
-     * pay first, then everyone else.
+     * $dto['checked_item_ids'] (optional) are the lines the caller checked
+     * for branch availability; a cart that changed since is refused.
      */
     public function initiateSplitCheckout(Customer $host, SquadSession $session, Store $store, array $dto): SquadSession
     {
         $this->guardIsHost($host, $session);
+        $deadline = now()->addMinutes(self::PAYMENT_WINDOW_MINUTES)->startOfSecond();
 
-        if (! in_array($session->status, ['open', 'locked'], true)) {
-            throw new \DomainException('This squad cannot start checkout from its current state.');
-        }
+        $this->locked($session, function (SquadSession $session) use ($store, $dto, $deadline) {
+            if (! in_array($session->status, ['open', 'locked'], true)) {
+                throw new \DomainException('This squad cannot start checkout from its current state.');
+            }
 
-        $items = $session->cartItems()->with('product')->get();
-        if ($items->isEmpty()) {
-            throw new \DomainException('Cart is empty.');
-        }
+            $items = $session->cartItems()->with('product')->get();
+            if ($items->isEmpty()) {
+                throw new \DomainException('Cart is empty.');
+            }
+            if (isset($dto['checked_item_ids'])
+                && $items->pluck('id')->sort()->values()->all() !== collect($dto['checked_item_ids'])->sort()->values()->all()) {
+                throw new \DomainException('The squad cart just changed. Please check it and try again.');
+            }
 
-        $perMember = $items->groupBy('squad_member_id')->map(
-            fn ($lines) => $lines->sum(fn (SquadCartItem $i) => $i->lineTotal())
-        );
+            // Finalize sends the order to the session's store once it is set.
+            $branch = $session->store_id === null ? $store : Store::find($session->store_id);
+            if ($branch && ! $branch->isOpenNow()) {
+                throw new SquadException('BRANCH_CLOSED', 'This branch is closed right now. Try again when it opens.');
+            }
 
-        if ($perMember->isEmpty()) {
-            throw new \DomainException('Nothing to pay for.');
-        }
+            foreach ($items as $item) {
+                $item->update($this->priced(
+                    fn () => $this->pricing->reprice($item),
+                    $item->name ?? $item->product?->getName(app()->getLocale())
+                ));
+            }
 
-        $deadline = now()->addMinutes(self::PAYMENT_WINDOW_MINUTES);
-
-        DB::transaction(function () use ($session, $store, $perMember, $deadline) {
-            if ($session->store_id === null) {
-                $session->update(['store_id' => $store->id]);
+            $perMember = $items->groupBy('squad_member_id')->map(
+                fn ($lines) => (int) $lines->sum(fn (SquadCartItem $i) => $i->lineTotal())
+            );
+            if ($perMember->sum() <= 0) {
+                throw new \DomainException('Nothing to pay for.');
             }
 
             foreach ($perMember as $memberId => $sharePiasters) {
+                // A share of zero has nothing to charge, so it is settled.
+                $free = $sharePiasters === 0;
                 SquadPayment::create([
                     'squad_session_id' => $session->id,
                     'squad_member_id'  => $memberId,
-                    'share_piasters'   => (int) $sharePiasters,
-                    'status'           => SquadPayment::STATUS_PENDING,
+                    'share_piasters'   => $sharePiasters,
+                    'status'           => $free ? SquadPayment::STATUS_PAID : SquadPayment::STATUS_PENDING,
+                    'gateway_stage'    => $free ? SquadPayment::STAGE_SETTLED : SquadPayment::STAGE_READY,
+                    'paid_at'          => $free ? now() : null,
                 ]);
             }
 
             $session->update([
+                'store_id'            => $session->store_id ?? $store->id,
                 'status'              => 'awaiting_payments',
                 'payment_method'      => 'card',
                 'payment_deadline_at' => $deadline,
@@ -247,14 +340,12 @@ class SquadOrderService
 
         $session->refresh()->load('payments.member.customer');
 
-        // Hard deadline — fires the finalizer if nothing else has by then.
-        // Cache::lock + isAwaitingPayments() guard makes this race-safe
-        // against host's manual push-now.
-        FinalizeSquadOrderJob::dispatch($session->id)->delay($deadline);
-
+        // The deadline is enforced by this job and, if it is lost, by the
+        // squad:settle-payments sweep.
+        $this->quietly(fn () => FinalizeSquadOrderJob::dispatch($session->id)->delay($deadline), 'finalize_job');
         // Listener fans out FCM pushes; SquadEvent broadcasts for sockets.
-        SquadCheckoutInitiated::dispatch($session);
-        broadcast(new SquadEvent($session->id, 'SquadCheckoutInitiated', [
+        $this->quietly(fn () => SquadCheckoutInitiated::dispatch($session), 'checkout_event');
+        $this->notify($session->id, 'SquadCheckoutInitiated', [
             'payment_deadline_at' => $deadline->toIso8601String(),
             'payments'            => $session->payments->map(fn ($p) => [
                 'id'              => $p->id,
@@ -262,192 +353,522 @@ class SquadOrderService
                 'share_piasters'  => $p->share_piasters,
                 'status'          => $p->status,
             ])->values(),
-        ]));
+        ]);
 
         return $session;
     }
 
     /**
-     * Member starts paying their share: we mint a fresh MPGS Hosted
-     * Session for this attempt and return the credentials the SDK needs.
-     * Returns the SquadPayment + gateway session details.
-     *
-     * Each call mints a NEW MPGS session (and gateway_order_id if the
-     * row was previously failed) — that way retries after a decline get
-     * a clean transaction, matching MPGS' one-PAY-per-session rule.
+     * Member starts (or restarts) paying their share. Every attempt gets a
+     * new gateway order, card session and idempotency key on the same row,
+     * and is refused while an earlier charge is still being checked.
      */
     public function startPayment(Customer $caller, SquadSession $session): array
     {
-        if (! $session->isAwaitingPayments()) {
-            throw new \DomainException('This squad is not collecting payments right now.');
-        }
-
         $member = $session->members()->where('customer_id', $caller->id)->first();
         if (! $member) {
             throw new \DomainException('You are not a member of this squad.');
         }
 
-        $payment = $session->activePaymentForMember($member->id);
-        if (! $payment) {
-            // No active row — either resolved (paid, skipped, refunded) or
-            // never created. Allow a retry from a clean slate when the
-            // last attempt failed/timed_out.
-            $lastFailed = $session->payments()
-                ->where('squad_member_id', $member->id)
-                ->whereIn('status', [SquadPayment::STATUS_FAILED, SquadPayment::STATUS_TIMED_OUT])
-                ->latest()
-                ->first();
-
-            if (! $lastFailed) {
-                throw new \DomainException('No payment is pending for you.');
-            }
-
-            // Recreate a fresh pending row off the failed one's share.
-            $payment = SquadPayment::create([
-                'squad_session_id' => $session->id,
-                'squad_member_id'  => $member->id,
-                'share_piasters'   => $lastFailed->share_piasters,
-                'status'           => SquadPayment::STATUS_PENDING,
-            ]);
+        $payment = $session->payments()->where('squad_member_id', $member->id)->latest('id')->first();
+        if ($payment?->gateway_stage === SquadPayment::STAGE_UNKNOWN) {
+            $this->checkUnknown($payment);
+            $session->refresh();
         }
 
+        $this->guardCanStartPayment($session, $payment?->fresh());
+
+        // Slow gateway call: outside the lock, so check again after it.
+        $gatewaySessionId = $this->mintMastercardSession();
+
+        $payment = $this->locked($session, function (SquadSession $session) use ($payment, $gatewaySessionId) {
+            $payment = $payment->fresh();
+            $this->guardCanStartPayment($session, $payment);
+
+            $payment->update([
+                'gateway_order_id'          => $this->generateGatewayOrderId(),
+                'mastercard_session_id'     => $gatewaySessionId,
+                'mastercard_transaction_id' => SquadPayment::PAY_TRANSACTION,
+                'auth_transaction_id'       => null,
+                'idempotency_key'           => (string) Str::uuid(),
+                'status'                    => SquadPayment::STATUS_PAYING,
+                'gateway_stage'             => SquadPayment::STAGE_READY,
+                'charge_started_at'         => null,
+                'gateway_checked_at'        => null,
+                'failed_reason'             => null,
+            ]);
+
+            return $payment;
+        });
+
+        return [
+            'payment'          => $payment,
+            'session_id'       => $payment->mastercard_session_id,
+            'gateway_order'    => $payment->gateway_order_id,
+            'transaction_id'   => $payment->mastercard_transaction_id,
+            'session_js_url'   => $this->mastercardSessionJsUrl(),
+            'webview_base_url' => $this->gatewayOrigin(),
+            'amount_egp'       => Money::piastersToDecimalString($payment->share_piasters),
+            'currency'         => $this->currency(),
+            'deadline_at'      => optional($session->payment_deadline_at)->toIso8601String(),
+        ];
+    }
+
+    private function guardCanStartPayment(SquadSession $session, ?SquadPayment $payment): void
+    {
+        if (! $session->isAwaitingPayments()) {
+            throw new \DomainException('This squad is not collecting payments right now.');
+        }
+        if ($session->isPastPaymentDeadline()) {
+            throw new \DomainException('The time to pay for this squad is over.');
+        }
+        if (! $payment) {
+            throw new \DomainException('No payment is pending for you.');
+        }
+        if ($payment->isInFlight()) {
+            throw new SquadException(
+                'PAYMENT_BEING_CHECKED',
+                'We are still checking your last payment with the bank. Please wait a moment before trying again.',
+                409
+            );
+        }
         if ($payment->isPaid()) {
             throw new \DomainException('Your share is already paid.');
         }
-
-        // Mint the MPGS session. Each row gets its own session id; we
-        // re-use the gateway_order_id across retries on the SAME row so
-        // MPGS treats them as one logical order.
-        if (empty($payment->gateway_order_id)) {
-            $payment->gateway_order_id = $this->generateGatewayOrderId();
+        if (! in_array($payment->status, [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING, SquadPayment::STATUS_FAILED], true)) {
+            throw new \DomainException('No payment is pending for you.');
         }
-        $payment->mastercard_session_id     = $this->mintMastercardSession();
-        $payment->mastercard_transaction_id = (string) Str::uuid();
-        $payment->status                    = SquadPayment::STATUS_PAYING;
-        $payment->failed_reason             = null;
-        $payment->save();
+    }
+
+    /**
+     * The member's card details are stored in the gateway session: run 3DS
+     * and charge, exactly like OrderController::checkout. Safe to repeat:
+     * only the request that claims the row talks to the gateway.
+     *
+     * @param array $dto idempotency_key, browser_details (incl. ipAddress)
+     * @return array{payment: SquadPayment, redirect_html: ?string} redirect_html is set when the bank wants a challenge
+     */
+    public function verifyPayment(Customer $caller, SquadSession $session, array $dto): array
+    {
+        $member = $session->members()->where('customer_id', $caller->id)->first();
+        $payment = SquadPayment::where('idempotency_key', $dto['idempotency_key'] ?? '')
+            ->where('squad_session_id', $session->id)
+            ->first();
+        if (! $member || ($payment && $payment->squad_member_id !== $member->id)) {
+            throw new \DomainException('You can only verify your own payment.');
+        }
+        if (! $payment) {
+            throw new \DomainException('This payment attempt is no longer valid. Please start again.');
+        }
+
+        if ($payment->gateway_stage === SquadPayment::STAGE_UNKNOWN) {
+            $this->checkUnknown($payment);
+        }
+
+        $claimed = $this->locked($session, function (SquadSession $session) use ($payment) {
+            $payment->refresh();
+            if ($payment->status === SquadPayment::STATUS_PENDING) {
+                throw new \DomainException('Start the payment first.');
+            }
+            if ($payment->status !== SquadPayment::STATUS_PAYING) {
+                return false;
+            }
+            if ($payment->isInFlight()) {
+                return false;
+            }
+            if (! $session->isAwaitingPayments() || $session->isPastPaymentDeadline()) {
+                $payment->update([
+                    'status'        => SquadPayment::STATUS_FAILED,
+                    'gateway_stage' => SquadPayment::STAGE_DECLINED,
+                    'failed_reason' => $session->isAwaitingPayments() ? 'deadline_elapsed' : 'session_no_longer_collecting',
+                ]);
+
+                return false;
+            }
+
+            return $this->attemptQuery($payment, [SquadPayment::STAGE_READY])
+                ->update(['gateway_stage' => SquadPayment::STAGE_AUTHENTICATING]) === 1;
+        });
+        $payment->refresh();
+
+        if (! $claimed) {
+            // Same request again while the bank challenge is open: show it again.
+            if ($payment->gateway_stage === SquadPayment::STAGE_CHALLENGE && $payment->status === SquadPayment::STATUS_PAYING) {
+                $html = Cache::get($this->challengeKey($payment));
+                if (is_string($html)) {
+                    return ['payment' => $payment, 'redirect_html' => $html];
+                }
+                $payment = $this->failAttempt($payment, 'session_expired');
+            }
+
+            return ['payment' => $payment, 'redirect_html' => null];
+        }
+
+        return $this->authenticateAndCharge($payment, (array) ($dto['browser_details'] ?? []));
+    }
+
+    private function authenticateAndCharge(SquadPayment $payment, array $browserDetails): array
+    {
+        $amount = Money::piastersToDecimalString($payment->share_piasters);
+
+        try {
+            $auth = $this->mastercard->initiateAuthentication(
+                $payment->gateway_order_id,
+                SquadPayment::AUTH_TRANSACTION,
+                $this->currency(),
+                $payment->mastercard_session_id
+            );
+            $authTransactionId = null;
+
+            if (($auth['success'] ?? false) && ($auth['authentication_required'] ?? true)) {
+                $authTransactionId = SquadPayment::AUTH_TRANSACTION;
+                $auth = $this->mastercard->authenticatePayer(
+                    $payment->gateway_order_id,
+                    SquadPayment::AUTH_TRANSACTION,
+                    $amount,
+                    $this->currency(),
+                    $payment->mastercard_session_id,
+                    rtrim((string) config('app.url'), '/') . '/api/v1/payment/mastercard/squad-3ds-return/' . $payment->gateway_order_id,
+                    $browserDetails
+                );
+            }
+        } catch (\Throwable $e) {
+            // Nothing was charged yet, so this is a plain failure.
+            Log::error('SQUAD_AUTHENTICATION_ERROR', ['squad_payment_id' => $payment->id, 'error' => $e->getMessage()]);
+            $auth = ['success' => false, 'error' => 'GATEWAY_ERROR'];
+        }
+
+        if (! ($auth['success'] ?? false)) {
+            return ['payment' => $this->failAttempt($payment, match ($auth['error'] ?? '') {
+                'CARD_NOT_SUPPORTED' => 'card_not_supported_use_another',
+                'CARD_AUTH_DECLINED' => 'authentication_failed',
+                default              => 'payment_gateway_error',
+            }), 'redirect_html' => null];
+        }
+
+        if ($auth['requires_redirect'] ?? false) {
+            $html = (string) $auth['redirect_html'];
+            Cache::put($this->challengeKey($payment), $html, now()->addMinutes(self::PAYMENT_WINDOW_MINUTES + 5));
+            $waiting = $this->attemptQuery($payment, [SquadPayment::STAGE_AUTHENTICATING])->update([
+                'gateway_stage'       => SquadPayment::STAGE_CHALLENGE,
+                'auth_transaction_id' => $authTransactionId,
+            ]) === 1;
+
+            return ['payment' => $payment->refresh(), 'redirect_html' => $waiting ? $html : null];
+        }
 
         return [
-            'payment'        => $payment,
-            'session_id'     => $payment->mastercard_session_id,
-            'gateway_order'  => $payment->gateway_order_id,
-            'transaction_id' => $payment->mastercard_transaction_id,
-            'session_js_url' => $this->mastercardSessionJsUrl(),
-            'amount_egp'     => number_format($payment->share_piasters / 100, 2),
-            'currency'       => 'EGP',
-            'deadline_at'    => optional($session->payment_deadline_at)->toIso8601String(),
+            'payment'       => $this->charge($payment, SquadPayment::STAGE_AUTHENTICATING, $authTransactionId),
+            'redirect_html' => null,
         ];
     }
 
     /**
-     * Member submits the SDK result. We hit MPGS' INITIATE_AUTHENTICATION
-     * (and AUTHENTICATE_PAYER if needed, but for native SDKs the client
-     * already finishes 3DS — so this just calls PAY), record the outcome
-     * on the SquadPayment, and trigger an evaluate-finalize.
+     * The bank sent the member back after a challenge.
      *
-     * Idempotency: if the same idempotency_key arrives twice we return
-     * the cached result, no double-PAY.
+     * @return array{session_id: ?int, error: ?string} error null means paid
      */
-    public function verifyPayment(Customer $caller, SquadSession $session, array $dto): SquadPayment
+    public function completeChallenge(string $gatewayOrderId, string $recommendation): array
     {
-        $payment = SquadPayment::where('idempotency_key', $dto['idempotency_key'] ?? '')->first();
-        if (! $payment || $payment->squad_session_id !== $session->id) {
-            throw new \DomainException('Unknown payment.');
+        $payment = SquadPayment::where('gateway_order_id', $gatewayOrderId)->first();
+        if (! $payment) {
+            return ['session_id' => null, 'error' => 'session_expired'];
         }
 
-        $member = $session->members()->where('customer_id', $caller->id)->first();
-        if (! $member || $payment->squad_member_id !== $member->id) {
-            throw new \DomainException('You can only verify your own payment.');
+        if ($payment->gateway_stage === SquadPayment::STAGE_CHALLENGE && $payment->status === SquadPayment::STATUS_PAYING) {
+            $payment = $recommendation !== '' && $recommendation !== 'PROCEED'
+                ? $this->failAttempt($payment, 'authentication_failed')
+                : $this->charge($payment, SquadPayment::STAGE_CHALLENGE, $payment->auth_transaction_id ?? SquadPayment::AUTH_TRANSACTION);
         }
 
-        // Idempotent return — terminal status, no further work.
-        if ($payment->isResolved()) {
-            return $payment;
+        $error = match (true) {
+            $payment->awaitsRefund(), $payment->status === SquadPayment::STATUS_REFUNDED => 'squad_closed',
+            $payment->isPaid()     => null,
+            $payment->isInFlight() => 'payment_processing',
+            $payment->status === SquadPayment::STATUS_PAYING => 'payment_processing',
+            $payment->failed_reason === 'authentication_failed' => 'authentication_failed',
+            in_array($payment->failed_reason, ['session_no_longer_collecting', 'session_cancelled', 'deadline_elapsed', 'skipped_by_host', 'skipped_by_push_now'], true) => 'squad_closed',
+            default => 'payment_failed',
+        };
+
+        return ['session_id' => $payment->squad_session_id, 'error' => $error];
+    }
+
+    /** Claim the share and send exactly one PAY for this attempt. */
+    private function charge(SquadPayment $payment, string $fromStage, ?string $authTransactionId): SquadPayment
+    {
+        $claimed = $this->locked($payment->session, function (SquadSession $session) use ($payment, $fromStage, $authTransactionId) {
+            if (! $session->isAwaitingPayments() || $session->isPastPaymentDeadline()) {
+                return false;
+            }
+
+            return $this->attemptQuery($payment, [$fromStage])->update([
+                'gateway_stage'       => SquadPayment::STAGE_CHARGING,
+                'auth_transaction_id' => $authTransactionId,
+                'charge_started_at'   => now(),
+            ]) === 1;
+        });
+
+        if (! $claimed) {
+            // Someone else is charging this attempt, or it is over. Only the
+            // second case changes the row: failAttempt leaves the first alone.
+            $open = $payment->session->fresh()->isAwaitingPayments();
+
+            return $this->failAttempt($payment, $open ? 'deadline_elapsed' : 'session_no_longer_collecting', [$fromStage]);
         }
 
-        if (! $session->isAwaitingPayments()) {
-            // Session already finalized / cancelled — abandon the in-flight
-            // attempt. Don't call PAY on MPGS, the order's gone.
-            $payment->update([
-                'status'        => SquadPayment::STATUS_FAILED,
-                'failed_reason' => 'session_no_longer_collecting',
-            ]);
-            $this->broadcastPaymentUpdate($session, $payment);
-            return $payment;
+        try {
+            $result = $this->mastercard->pay(
+                gatewayOrderId: $payment->gateway_order_id,
+                transactionId:  SquadPayment::PAY_TRANSACTION,
+                amount:         Money::piastersToDecimalString($payment->share_piasters),
+                currency:       $this->currency(),
+                sessionId:      $payment->mastercard_session_id,
+                authenticationTransactionId: $authTransactionId,
+            );
+        } catch (\Throwable $e) {
+            Log::error('SQUAD_PAY_NO_ANSWER', ['squad_payment_id' => $payment->id, 'error' => $e->getMessage()]);
+            $result = ['success' => false, 'outcome' => 'unknown'];
         }
 
-        $shareMajor = number_format($payment->share_piasters / 100, 2, '.', '');
-
-        $payResult = $this->mastercard->pay(
-            gatewayOrderId: $payment->gateway_order_id,
-            transactionId:  $payment->mastercard_transaction_id,
-            amount:         $shareMajor,
-            currency:       'EGP',
-            sessionId:      $payment->mastercard_session_id,
-        );
-
-        if ($payResult['success']) {
-            $payment->update([
-                'status'  => SquadPayment::STATUS_PAID,
-                'paid_at' => now(),
-            ]);
-        } else {
-            $payment->update([
-                'status'        => SquadPayment::STATUS_FAILED,
-                'failed_reason' => $payResult['message'] ?? ($payResult['error'] ?? 'pay_failed'),
-            ]);
+        if ($result['success'] ?? false) {
+            return $this->settle($payment, 'paid');
+        }
+        // Without credentials no request was sent.
+        if (($result['outcome'] ?? 'unknown') === 'declined' || ($result['error'] ?? '') === 'PAYMENT_CONFIG_MISSING') {
+            return $this->settle($payment, 'not_paid', 'payment_declined');
         }
 
-        $this->broadcastPaymentUpdate($session->fresh(), $payment);
-        $this->evaluateFinalize($session->fresh());
+        $payment = $this->settle($payment, 'unknown');
 
-        return $payment->fresh();
+        return $this->checkUnknown($payment);
     }
 
     /**
-     * Host marks a stuck member as skipped — their items drop from the
-     * finalize step. Same-session-only; cannot skip a member whose
-     * payment is already `paid` (that would lose their money). Triggers
-     * an evaluate-finalize so a single-remaining-pending skip auto-pushes.
+     * Record what became of a PAY. Only the attempt that was charging (or
+     * unknown) is touched, so repeated answers change nothing. A success
+     * also counts after the same attempt was written off as not paid.
+     *
+     * Money that arrives when the share is no longer wanted (squad closed,
+     * cancelled, member skipped or timed out) is sent back at once.
+     */
+    private function settle(SquadPayment $payment, string $state, string $reason = 'payment_declined'): SquadPayment
+    {
+        [$changed, $late] = $this->locked($payment->session, function (SquadSession $session) use ($payment, $state, $reason) {
+            $row = SquadPayment::whereKey($payment->id)->lockForUpdate()->firstOrFail();
+            if ($row->gateway_order_id !== $payment->gateway_order_id) {
+                return [false, $state === 'paid' ? 'replaced' : false];
+            }
+            if (! $row->isInFlight() && ! ($state === 'paid' && $row->gateway_stage === SquadPayment::STAGE_DECLINED)) {
+                return [false, false];
+            }
+
+            $wanted = $session->isAwaitingPayments()
+                && in_array($row->status, [SquadPayment::STATUS_PAYING, SquadPayment::STATUS_FAILED], true);
+
+            if ($state === 'paid') {
+                $row->update([
+                    'status'             => SquadPayment::STATUS_PAID,
+                    'paid_at'            => now(),
+                    'gateway_checked_at' => now(),
+                    'gateway_stage'      => $wanted ? SquadPayment::STAGE_SETTLED : SquadPayment::STAGE_REFUND_DUE,
+                    'failed_reason'      => $wanted ? null : 'paid_after_squad_closed',
+                ]);
+
+                return [true, ! $wanted];
+            }
+
+            if ($state === 'unknown') {
+                $row->update(['gateway_stage' => SquadPayment::STAGE_UNKNOWN]);
+
+                return [false, false];
+            }
+
+            // not_paid, or refunded at the gateway by someone outside the app.
+            $row->update([
+                'gateway_stage'      => SquadPayment::STAGE_DECLINED,
+                'gateway_checked_at' => now(),
+            ] + ($row->status === SquadPayment::STATUS_PAYING ? [
+                'status'        => SquadPayment::STATUS_FAILED,
+                'failed_reason' => $state === 'refunded' ? 'payment_refunded' : $reason,
+            ] : []));
+
+            return [true, false];
+        });
+
+        if ($late === 'replaced') {
+            $this->refundReplacedAttempt($payment);
+        }
+        $payment->refresh();
+        if ($late === true) {
+            Log::warning('SQUAD_LATE_PAYMENT_REFUND', [
+                'squad_payment_id' => $payment->id,
+                'gateway_order_id' => $payment->gateway_order_id,
+            ]);
+            $this->refunder->refund($payment);
+            $payment->refresh();
+        }
+        if ($changed) {
+            $this->notifyPayment($payment);
+            $this->evaluateFinalize($payment->session->fresh());
+            $payment->refresh();
+        }
+
+        return $payment;
+    }
+
+    /**
+     * A charge went through after the member already started another
+     * attempt. The row now belongs to that attempt, so this money goes
+     * back directly and is always logged for a person to check.
+     */
+    private function refundReplacedAttempt(SquadPayment $attempt): void
+    {
+        $result = ['success' => false];
+        $this->quietly(function () use ($attempt, &$result) {
+            $result = $this->mastercard->refund(
+                $attempt->gateway_order_id,
+                'refund_1',
+                Money::piastersToDecimalString($attempt->share_piasters),
+                $this->currency()
+            );
+        }, 'refund_replaced_attempt');
+
+        Log::critical('SQUAD_REPLACED_ATTEMPT_CHARGED', [
+            'squad_payment_id' => $attempt->id,
+            'gateway_order_id' => $attempt->gateway_order_id,
+            'share_piasters'   => $attempt->share_piasters,
+            'refunded'         => $result['success'],
+            'action_required'  => 'Check in the gateway portal that this order was refunded.',
+        ]);
+    }
+
+    /** Ask the gateway what became of a PAY whose answer was lost. */
+    public function checkUnknown(SquadPayment $payment): SquadPayment
+    {
+        if ($payment->gateway_stage !== SquadPayment::STAGE_UNKNOWN) {
+            return $payment;
+        }
+
+        $known = $this->mastercard->retrieveOrder($payment->gateway_order_id);
+        SquadPayment::whereKey($payment->id)->update(['gateway_checked_at' => now()]);
+
+        if (in_array($known['state'], ['paid', 'refunded'], true)) {
+            if (Money::toPiasters($known['captured']) !== $payment->share_piasters) {
+                Log::critical('SQUAD_CAPTURED_AMOUNT_MISMATCH', [
+                    'squad_payment_id' => $payment->id,
+                    'gateway_order_id' => $payment->gateway_order_id,
+                    'captured'         => $known['captured'],
+                    'share_piasters'   => $payment->share_piasters,
+                ]);
+
+                return $payment->refresh();
+            }
+
+            return $this->settle($payment, $known['state']);
+        }
+
+        // "Not paid" right after a timeout may only mean "not arrived yet".
+        $arrived = $payment->charge_started_at === null
+            || $payment->charge_started_at->lte(now()->subSeconds(self::LOOKUP_TRUST_SECONDS));
+        if ($known['state'] === 'not_paid' && $arrived) {
+            return $this->settle($payment, 'not_paid', 'payment_not_completed');
+        }
+
+        return $payment->refresh();
+    }
+
+    /** End an attempt that has not been charged. Leaves any other attempt alone. */
+    private function failAttempt(
+        SquadPayment $payment,
+        string $reason,
+        array $stages = [SquadPayment::STAGE_AUTHENTICATING, SquadPayment::STAGE_CHALLENGE],
+    ): SquadPayment {
+        $failed = $this->attemptQuery($payment, $stages)->update([
+            'status'        => SquadPayment::STATUS_FAILED,
+            'gateway_stage' => SquadPayment::STAGE_DECLINED,
+            'failed_reason' => $reason,
+        ]) === 1;
+
+        $payment->refresh();
+        if ($failed) {
+            $this->notifyPayment($payment);
+            $this->evaluateFinalize($payment->session->fresh());
+        }
+
+        return $payment;
+    }
+
+    /** This attempt (not a later one on the same row), still paying, in one of these stages. */
+    private function attemptQuery(SquadPayment $payment, array $stages): \Illuminate\Database\Eloquent\Builder
+    {
+        return SquadPayment::whereKey($payment->id)
+            ->where('status', SquadPayment::STATUS_PAYING)
+            ->where('gateway_order_id', $payment->gateway_order_id)
+            ->where(function ($q) use ($stages) {
+                $q->whereIn('gateway_stage', $stages);
+                if (in_array(SquadPayment::STAGE_READY, $stages, true)) {
+                    $q->orWhereNull('gateway_stage');
+                }
+            });
+    }
+
+    /**
+     * Host drops a member who has not paid; their items leave the order.
+     * Not possible for a paid member or while their charge is running.
      */
     public function skipMember(Customer $host, SquadSession $session, SquadMember $member): SquadPayment
     {
         $this->guardIsHost($host, $session);
-        if (! $session->isAwaitingPayments()) {
-            throw new \DomainException('Squad is no longer collecting payments.');
-        }
+        $this->checkUnknownCharges($session);
 
-        $payment = $session->activePaymentForMember($member->id);
-        if (! $payment) {
-            throw new \DomainException('No active payment for that member.');
-        }
-        if ($payment->isPaid()) {
-            throw new \DomainException('Cannot skip a paid member.');
-        }
+        $payment = $this->locked($session, function (SquadSession $session) use ($member) {
+            if (! $session->isAwaitingPayments()) {
+                throw new \DomainException('Squad is no longer collecting payments.');
+            }
 
-        $payment->update([
-            'status'        => SquadPayment::STATUS_SKIPPED,
-            'failed_reason' => 'skipped_by_host',
-        ]);
-        $this->broadcastPaymentUpdate($session->fresh(), $payment);
+            $payment = $session->payments()->where('squad_member_id', $member->id)->latest('id')->first();
+            if ($payment?->isPaid()) {
+                throw new \DomainException('Cannot skip a paid member.');
+            }
+            if (! $payment || ! in_array($payment->status, [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING, SquadPayment::STATUS_FAILED], true)) {
+                throw new \DomainException('No active payment for that member.');
+            }
+            $this->guardNoCharge($payment->isInFlight());
+
+            $payment->update([
+                'status'        => SquadPayment::STATUS_SKIPPED,
+                'failed_reason' => 'skipped_by_host',
+            ]);
+
+            return $payment;
+        });
+
+        $this->notifyPayment($payment);
         $this->evaluateFinalize($session->fresh());
 
         return $payment;
     }
 
     /**
-     * Host clicks "Push now" — drop every still-pending payment to
-     * timed_out and run the finalizer with whoever's already paid.
-     * Requires at least one paid member; otherwise tell the host to wait
-     * (we don't push empty orders).
+     * Host clicks "Push now" — everyone who has not paid is dropped and the
+     * order is made from the paid shares. Needs at least one paid share and
+     * no charge in progress.
      */
     public function pushNow(Customer $host, SquadSession $session): Order
     {
         $this->guardIsHost($host, $session);
+        $this->checkUnknownCharges($session);
+
+        // The last answer from the gateway may just have closed the squad.
+        $session->refresh();
+        if ($session->status === 'checked_out' && $session->order_id) {
+            return Order::findOrFail($session->order_id);
+        }
         if (! $session->isAwaitingPayments()) {
             throw new \DomainException('Squad is no longer collecting payments.');
         }
-        if ($session->payments()->where('status', SquadPayment::STATUS_PAID)->doesntExist()) {
+        if ($session->payableShares()->where('share_piasters', '>', 0)->doesntExist()) {
             throw new \DomainException('Nothing paid yet — wait for at least one share.');
         }
 
@@ -455,248 +876,350 @@ class SquadOrderService
     }
 
     /**
-     * Squad cancellation. If any payments are charged, refund them via
-     * MPGS first; only flip status when refunds resolve. Refund failures
-     * are logged but don't abort the cancel — operations can sweep later.
+     * Host cancels the squad. Paid shares are refunded right away; a refund
+     * that fails is logged and retried by the sweep.
      */
     public function cancelSession(Customer $host, SquadSession $session): void
     {
         $this->guardIsHost($host, $session);
+        $this->checkUnknownCharges($session);
 
-        if (in_array($session->status, ['checked_out', 'cancelled'], true)) {
-            throw new \DomainException('Squad already closed.');
-        }
-
-        $lock = Cache::lock('squad_finalize:' . $session->id, 60);
-        if (! $lock->get()) {
-            throw new \DomainException('Squad is being finalized — try again in a moment.');
-        }
-
-        try {
-            $session->refresh();
-
-            // Refund any charged shares before flipping the session
-            // closed. Best-effort: failures are logged but the cancel
-            // still proceeds (we don't want a gateway hiccup to leave
-            // hosts stranded with a frozen squad).
-            $charged = $session->payments()
-                ->whereIn('status', SquadPayment::CHARGED_STATUSES)
-                ->get();
-
-            foreach ($charged as $payment) {
-                $this->refundPayment($payment, reason: 'session_cancelled');
+        $this->locked($session, function (SquadSession $session) {
+            if (in_array($session->status, ['checked_out', 'cancelled'], true)) {
+                throw new \DomainException('Squad already closed.');
             }
+            $this->guardNoCharge($session->hasChargeInFlight());
 
-            // Any still-pending rows: abandon them.
             $session->payments()
                 ->whereIn('status', [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING])
                 ->update([
                     'status'        => SquadPayment::STATUS_FAILED,
+                    'gateway_stage' => SquadPayment::STAGE_DECLINED,
                     'failed_reason' => 'session_cancelled',
                 ]);
-
+            $this->refunder->markDue($session, 'session_cancelled');
             $session->update(['status' => 'cancelled']);
-        } finally {
-            $lock->release();
-        }
+        });
 
-        broadcast(new SquadEvent($session->id, 'SquadCancelled', [
-            'cancelled_by' => $host->name,
-        ]));
+        $session->refresh();
+        $this->refunder->refundDue($session);
+
+        $this->notify($session->id, 'SquadCancelled', ['cancelled_by' => $host->name]);
     }
 
     /**
-     * The atomic finalizer. Called from three entry points:
-     *   - FinalizeSquadOrderJob (deadline elapsed)
-     *   - pushNow() (host force-finalize)
-     *   - evaluateFinalize() (all payments resolved)
-     *
-     * Guarded by Cache::lock so the three can race safely — first one
-     * wins, the rest no-op. Builds items_snapshot from PAID members
-     * only, creates the Order, fires OrderCreated (→ PushOrderToFoodics),
-     * flips session → checked_out.
+     * Close the squad: one order with the paid members' items, or cancelled
+     * when nobody paid. Runs once, whoever calls it:
+     *   - evaluateFinalize() (everyone paid or was skipped)
+     *   - pushNow() (host)
+     *   - FinalizeSquadOrderJob / the sweep (deadline)
      */
     public function finalizeSquadOrder(SquadSession $session, string $reason = 'auto'): Order
     {
-        $lock = Cache::lock('squad_finalize:' . $session->id, 120);
-        if (! $lock->get()) {
-            throw new \DomainException('Finalize already in progress.');
-        }
-
-        try {
-            $session->refresh();
+        [$order, $outcome] = $this->locked($session, function (SquadSession $session) use ($reason) {
             if (! $session->isAwaitingPayments()) {
-                // Race winner already finalized or cancelled — return the
-                // existing order if there is one, else surface a clear error.
                 if ($session->order_id) {
-                    return Order::findOrFail($session->order_id);
+                    return [Order::findOrFail($session->order_id), 'existing'];
                 }
                 throw new \DomainException('Session is not in a finalizable state.');
             }
 
-            // Reason='deadline_elapsed' or 'host_push_now' both flush any
-            // still-pending payments. The 'auto' path (last-member-resolved)
-            // doesn't need this since by definition nothing's pending.
-            if ($reason !== 'auto') {
-                $session->payments()
-                    ->whereIn('status', [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING])
-                    ->update([
-                        'status'        => SquadPayment::STATUS_TIMED_OUT,
-                        'failed_reason' => $reason === 'host_push_now' ? 'skipped_by_push_now' : 'deadline_elapsed',
-                    ]);
+            // Never close past a running charge. At the deadline, a charge
+            // whose result stays unknown stops holding up the others after a
+            // while; if it turns out paid, settle() refunds it.
+            $graceOver = $reason === 'deadline_elapsed'
+                && $session->payment_deadline_at?->lte(now()->subMinutes(self::UNKNOWN_GRACE_MINUTES));
+            $this->guardNoCharge($graceOver
+                ? $session->payments()->where('status', SquadPayment::STATUS_PAYING)->where('gateway_stage', SquadPayment::STAGE_CHARGING)->exists()
+                : $session->hasChargeInFlight());
+
+            if ($reason === 'auto' && ! $session->allPaymentsResolved()) {
+                throw new \DomainException('Some members have not paid yet.');
             }
 
-            $paidMemberIds = $session->paidMemberIds();
-            if (empty($paidMemberIds)) {
-                // Everyone failed/skipped/timed_out — no order to push.
+            $session->payments()
+                ->whereIn('status', [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING])
+                ->update([
+                    'status'        => SquadPayment::STATUS_TIMED_OUT,
+                    'failed_reason' => $reason === 'host_push_now' ? 'skipped_by_push_now' : 'deadline_elapsed',
+                ]);
+
+            $shares = $session->payableShares()->get();
+            $paidPiasters = (int) $shares->sum('share_piasters');
+            if ($paidPiasters === 0) {
                 $session->update(['status' => 'cancelled']);
-                broadcast(new SquadEvent($session->id, 'SquadCancelled', [
-                    'cancelled_by' => 'system',
-                    'reason'       => 'no_payments',
-                ]));
-                throw new \DomainException('No paid members — nothing to push to Foodics.');
+
+                return [null, 'no_payments'];
             }
 
             $items = $session->cartItems()
                 ->with('product')
-                ->whereIn('squad_member_id', $paidMemberIds)
+                ->whereIn('squad_member_id', $shares->pluck('squad_member_id'))
                 ->get();
+            $itemsPiasters = (int) $items->sum(fn (SquadCartItem $i) => $i->lineTotal());
 
-            $itemsSnapshot = $items->map(fn (SquadCartItem $item) => [
-                'product_id'      => $item->product_id,
-                'name_en'         => $item->product?->getName('en') ?? '',
-                'name_ar'         => $item->product?->getName('ar') ?? '',
-                'quantity'        => $item->quantity,
-                'unit_price'      => $item->unit_price,
-                'line_total'      => $item->lineTotal(),
-                'modifiers'       => $item->modifiers ?? [],
-                'note'            => $item->note,
-                'squad_member_id' => $item->squad_member_id,
-                'product_kind'    => $item->product_kind,
-            ])->toArray();
+            if ($itemsPiasters !== $paidPiasters) {
+                // Cannot happen while the cart is locked. Better to give the
+                // money back than to make an order that does not match it.
+                Log::critical('SQUAD_TOTAL_MISMATCH', [
+                    'squad_session_id' => $session->id,
+                    'items_piasters'   => $itemsPiasters,
+                    'paid_piasters'    => $paidPiasters,
+                ]);
+                $this->refunder->markDue($session, 'order_failed');
+                $session->update(['status' => 'cancelled']);
 
-            $subtotal = $items->sum(fn ($i) => $i->lineTotal());
+                return [null, 'order_failed'];
+            }
 
+            $total = Money::piastersToDecimalString($paidPiasters);
             $order = Order::create([
-                'platform' => \App\Support\ClientPlatform::SQUAD,
-                'customer_id'    => $session->host_id,
-                'store_id'       => $session->store_id,
-                'status'         => 'pending',
-                'items_snapshot' => $itemsSnapshot,
-                'total'          => $subtotal / 100,
-                'metadata'       => [
-                    'squad_session_id'    => $session->id,
-                    'paid_member_count'   => count($paidMemberIds),
-                    'finalize_reason'     => $reason,
-                    'payment_method'      => 'card',
-                ],
+                'platform'          => ClientPlatform::SQUAD,
+                'customer_id'       => $session->host_id,
+                'store_id'          => $session->store_id,
+                'status'            => 'received',
+                'total'             => $total,
+                'subtotal'          => $total,
+                'discount'          => 0,
+                'payment_method'    => 'card',
+                'payment_method_id' => PaymentMethod::where('code', 'card')->value('id'),
+                'pickup_code'       => $this->orders->generatePickupCode(),
+                // Unique per store: a second order for this squad is refused by the DB.
+                'idempotency_key'   => 'squad-' . $session->id,
+                'items_snapshot'    => $items->map(fn (SquadCartItem $i) => $this->pricing->snapshotLine($i))->values()->all(),
+                'modifiers_snapshot' => $items->map(fn () => null)->values()->all(),
             ]);
+            // gateway_order_id stays empty: there is one per member, on
+            // squad_payments. RefundService handles squad orders from there.
 
-            $session->update([
-                'status'   => 'checked_out',
-                'order_id' => $order->id,
-            ]);
+            $session->update(['status' => 'checked_out', 'order_id' => $order->id]);
 
-            // Fires the OrderCreated listener chain → PushOrderToFoodics.
-            // DB::afterCommit not needed: we're outside an outer transaction.
-            event(new OrderCreated($order));
+            return [$order, 'created'];
+        });
 
-            broadcast(new SquadEvent($session->id, 'SquadCheckedOut', [
-                'order_id' => $order->id,
-                'total'    => $subtotal,
-                'reason'   => $reason,
-            ]));
+        $session->refresh();
 
+        if ($outcome === 'existing') {
             return $order;
-        } finally {
-            $lock->release();
         }
+
+        if ($order === null) {
+            $this->refunder->refundDue($session);
+            $this->notify($session->id, 'SquadCancelled', ['cancelled_by' => 'system', 'reason' => $outcome]);
+            throw new \DomainException($outcome === 'no_payments'
+                ? 'Nobody paid, so the squad was cancelled.'
+                : 'The order could not be made. Everyone who paid is being refunded.');
+        }
+
+        // The order exists and is paid from here on: nothing below may fail
+        // the request. If a listener throws, still send it to the branch
+        // (the job does nothing when the order was already pushed).
+        if (! $this->quietly(fn () => event(new OrderCreated($order)), 'order_created')) {
+            $this->quietly(fn () => PushOrderToFoodics::dispatch($order->id), 'foodics_push');
+        }
+        $this->notify($session->id, 'SquadCheckedOut', [
+            'order_id' => $order->id,
+            'total'    => Money::toPiasters((float) $order->total),
+            'reason'   => $reason,
+        ]);
+
+        return $order;
+    }
+
+    /**
+     * Sweep, every minute: finish what a lost request, worker or delayed
+     * job left behind. Every step is safe to repeat.
+     */
+    public function settleOpenPayments(): void
+    {
+        // Charges whose request died: the result is unknown now.
+        SquadPayment::where('gateway_stage', SquadPayment::STAGE_CHARGING)
+            ->where('charge_started_at', '<', now()->subSeconds(self::STALE_CHARGE_SECONDS))
+            ->update(['gateway_stage' => SquadPayment::STAGE_UNKNOWN]);
+
+        // Every minute for the first hour, then every 30 minutes.
+        SquadPayment::where('gateway_stage', SquadPayment::STAGE_UNKNOWN)
+            ->where(fn ($q) => $q
+                ->where('charge_started_at', '>', now()->subHour())
+                ->orWhereNull('gateway_checked_at')
+                ->orWhere('gateway_checked_at', '<', now()->subMinutes(30)))
+            ->orderBy('gateway_checked_at')
+            ->limit(50)
+            ->get()
+            ->each(fn (SquadPayment $payment) => $this->quietly(function () use ($payment) {
+                $payment = $this->checkUnknown($payment);
+                if ($payment->isInFlight() && $payment->charge_started_at?->lt(now()->subHour())) {
+                    Log::critical('SQUAD_PAYMENT_STILL_UNKNOWN', [
+                        'squad_payment_id' => $payment->id,
+                        'gateway_order_id' => $payment->gateway_order_id,
+                        'action_required'  => 'Check this order in the gateway portal.',
+                    ]);
+                }
+            }, 'sweep_lookup'));
+
+        // Authentications whose request died: nothing was charged, let the member retry.
+        SquadPayment::where('status', SquadPayment::STATUS_PAYING)
+            ->where('gateway_stage', SquadPayment::STAGE_AUTHENTICATING)
+            ->where('updated_at', '<', now()->subSeconds(self::STALE_AUTHENTICATION_SECONDS))
+            ->limit(50)
+            ->get()
+            ->each(fn (SquadPayment $payment) => $this->quietly(
+                fn () => $this->failAttempt($payment, 'payment_gateway_error', [SquadPayment::STAGE_AUTHENTICATING]),
+                'sweep_authentication'
+            ));
+
+        $this->quietly(fn () => $this->refunder->retryPending(), 'sweep_refunds');
+
+        SquadSession::whereIn('status', self::COLLECTING)
+            ->orderBy('payment_deadline_at')
+            ->limit(200)
+            ->get()
+            ->each(fn (SquadSession $session) => $this->quietly(fn () => $this->evaluateFinalize($session), 'sweep_finalize'));
     }
 
     // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
 
+    /** Close the squad if nobody is left to wait for or the time is over. */
     private function evaluateFinalize(SquadSession $session): void
     {
         if (! $session->isAwaitingPayments()) {
             return;
         }
 
-        // Last pending resolved → auto-finalize. If everyone failed,
-        // finalizeSquadOrder() flips to cancelled itself.
-        if ($session->allPaymentsResolved()) {
+        $reason = match (true) {
+            $session->allPaymentsResolved()    => 'auto',
+            $session->isPastPaymentDeadline()  => 'deadline_elapsed',
+            default                            => null,
+        };
+
+        if ($reason !== null) {
             try {
-                $this->finalizeSquadOrder($session, reason: 'auto');
+                $this->finalizeSquadOrder($session, $reason);
             } catch (\DomainException $e) {
-                // Race lost or no paid members — handled inside finalize.
-                Log::info('SQUAD_AUTO_FINALIZE_SOFT_FAIL', [
-                    'squad_session_id' => $session->id,
-                    'error'            => $e->getMessage(),
-                ]);
+                // A charge is still running, someone else closed it, or
+                // nobody paid. The sweep comes back for the first case.
+                Log::info('SQUAD_FINALIZE_NOT_DONE', ['squad_session_id' => $session->id, 'reason' => $e->getMessage()]);
+            } catch (\Throwable $e) {
+                // The caller just took a payment: that must still be
+                // reported as paid. The sweep tries again in a minute.
+                Log::critical('SQUAD_FINALIZE_FAILED', ['squad_session_id' => $session->id, 'error' => $e->getMessage()]);
             }
+
             return;
         }
 
-        // Otherwise, at least one resolved → flip to partially_paid so
-        // the UI can show progress and host gets the "push now" affordance.
-        if ($session->status === 'awaiting_payments'
-            && $session->payments()->whereIn('status', [
-                SquadPayment::STATUS_PAID,
-                SquadPayment::STATUS_FAILED,
-                SquadPayment::STATUS_SKIPPED,
-            ])->exists()
-        ) {
-            $session->update(['status' => 'partially_paid']);
+        // At least one share is settled: lets the UI show progress and
+        // gives the host the "push now" button.
+        if ($session->payments()->whereIn('status', [
+            SquadPayment::STATUS_PAID,
+            SquadPayment::STATUS_FAILED,
+            SquadPayment::STATUS_SKIPPED,
+        ])->exists()) {
+            SquadSession::whereKey($session->id)
+                ->where('status', 'awaiting_payments')
+                ->update(['status' => 'partially_paid']);
         }
     }
 
-    private function refundPayment(SquadPayment $payment, string $reason): void
+    /** Run $fn in a transaction that holds this squad's row lock. DB work only. */
+    private function locked(SquadSession $session, callable $fn): mixed
     {
-        if (! $payment->isPaid()) {
-            return;
-        }
-        $shareMajor = number_format($payment->share_piasters / 100, 2, '.', '');
-        $refundTxId = (string) Str::uuid();
-
-        $result = $this->mastercard->refund(
-            gatewayOrderId: $payment->gateway_order_id,
-            transactionId:  $refundTxId,
-            amount:         $shareMajor,
-            currency:       'EGP',
+        return DB::transaction(
+            fn () => $fn(SquadSession::whereKey($session->id)->lockForUpdate()->firstOrFail()),
+            3
         );
+    }
 
-        if ($result['success']) {
-            $payment->update([
-                'status'                => SquadPayment::STATUS_REFUNDED,
-                'refund_transaction_id' => $result['gateway_reference'] ?? $refundTxId,
-                'refunded_at'           => now(),
-                'failed_reason'         => $reason,
-            ]);
-        } else {
-            Log::error('SQUAD_REFUND_FAILED', [
-                'squad_payment_id' => $payment->id,
-                'reason'           => $reason,
-                'error'            => $result['message'] ?? ($result['error'] ?? 'refund_failed'),
-            ]);
-            // Don't flip to refunded — leaves the row in 'paid' so ops can
-            // see the orphan and settle it manually. Refund failure is
-            // tracked separately in failed_reason.
-            $payment->update(['failed_reason' => 'refund_failed: ' . ($result['message'] ?? '')]);
+    private function checkUnknownCharges(SquadSession $session): void
+    {
+        $session->payments()
+            ->where('status', SquadPayment::STATUS_PAYING)
+            ->where('gateway_stage', SquadPayment::STAGE_UNKNOWN)
+            ->get()
+            ->each(fn (SquadPayment $payment) => $this->checkUnknown($payment));
+    }
+
+    private function guardNoCharge(bool $inFlight): void
+    {
+        if ($inFlight) {
+            throw new SquadException(
+                'PAYMENT_IN_PROGRESS',
+                'A member is paying right now. Try again in a moment.',
+                409
+            );
         }
     }
 
-    private function broadcastPaymentUpdate(SquadSession $session, SquadPayment $payment): void
+    private function guardItemInSession(SquadMember $member, SquadCartItem $item): void
     {
-        broadcast(new SquadEvent($session->id, 'SquadPaymentUpdated', [
+        if ($item->squad_session_id !== $member->squad_session_id) {
+            throw new \DomainException('This item is not in your squad.');
+        }
+    }
+
+    /** Pricing problems are the customer's to fix, so report them as such. */
+    private function priced(callable $fn, ?string $itemName = null): array
+    {
+        try {
+            return $fn();
+        } catch (\InvalidArgumentException $e) {
+            throw new \DomainException(($itemName ? "{$itemName}: " : '') . $e->getMessage());
+        }
+    }
+
+    private function currency(): string
+    {
+        return config('mastercard.currency', 'EGP');
+    }
+
+    private function challengeKey(SquadPayment $payment): string
+    {
+        return 'squad_3ds_challenge:' . $payment->gateway_order_id;
+    }
+
+    /** Side effects (sockets, pushes, queue) must never break a payment. */
+    private function quietly(callable $fn, string $what): bool
+    {
+        try {
+            $fn();
+
+            return true;
+        } catch (\Throwable $e) {
+            Log::error('SQUAD_SIDE_EFFECT_FAILED', ['what' => $what, 'error' => $e->getMessage()]);
+
+            return false;
+        }
+    }
+
+    private function notify(int $sessionId, string $name, array $payload): void
+    {
+        $this->quietly(function () use ($sessionId, $name, $payload) {
+            broadcast(new SquadEvent($sessionId, $name, $payload));
+        }, $name);
+    }
+
+    private function notifyCart(int $sessionId): void
+    {
+        $this->quietly(function () use ($sessionId) {
+            if ($session = SquadSession::find($sessionId)) {
+                broadcast(new SquadEvent($session->id, 'SquadCartUpdated', $this->cartPayload($session)));
+            }
+        }, 'SquadCartUpdated');
+    }
+
+    private function notifyPayment(SquadPayment $payment): void
+    {
+        $this->notify($payment->squad_session_id, 'SquadPaymentUpdated', [
             'payment_id'     => $payment->id,
             'member_id'      => $payment->squad_member_id,
             'status'         => $payment->status,
             'share_piasters' => $payment->share_piasters,
             'paid_at'        => optional($payment->paid_at)->toIso8601String(),
             'failed_reason'  => $payment->failed_reason,
-            'session_status' => $session->status,
-        ]));
+            'session_status' => SquadSession::whereKey($payment->squad_session_id)->value('status'),
+        ]);
     }
 
     private function mintMastercardSession(): string
@@ -711,25 +1234,30 @@ class SquadOrderService
         $version     = config('mastercard.api_version');
 
         if (! $apiUsername || ! $apiPassword) {
-            throw new \RuntimeException('Mastercard is not configured.');
+            throw new SquadException('PAYMENT_CONFIG_MISSING', 'payment_gateway_not_configured', 503);
         }
 
         $url = "{$base}/api/rest/version/{$version}/merchant/{$merchantId}/session";
-        $response = Http::withBasicAuth($apiUsername, $apiPassword)
-            ->withHeaders(['Accept' => 'application/json', 'Content-Type' => 'application/json'])
-            ->post($url, ['session' => ['authenticationLimit' => 25]]);
+        try {
+            $response = Http::withBasicAuth($apiUsername, $apiPassword)
+                ->withHeaders(['Accept' => 'application/json', 'Content-Type' => 'application/json'])
+                ->post($url, ['session' => ['authenticationLimit' => 25]]);
+        } catch (ConnectionException $e) {
+            Log::error('Mastercard session connection failed', ['message' => $e->getMessage()]);
+            throw new SquadException('SESSION_CREATE_FAILED', 'payment_gateway_unreachable', 502);
+        }
 
         if (! $response->successful()) {
             Log::warning('Mastercard session mint failed', [
                 'status' => $response->status(),
                 'body'   => $response->body(),
             ]);
-            throw new \RuntimeException('Could not create payment session.');
+            throw new SquadException('SESSION_CREATE_FAILED', 'payment_gateway_error', 502);
         }
 
         $sessionId = $response->json('session.id');
         if (! $sessionId) {
-            throw new \RuntimeException('Payment gateway returned no session id.');
+            throw new SquadException('SESSION_CREATE_FAILED', 'invalid_gateway_response', 502);
         }
         return $sessionId;
     }
@@ -742,9 +1270,18 @@ class SquadOrderService
         return "{$base}/form/version/{$version}/merchant/{$merchantId}/session.js";
     }
 
+    /** Origin of the gateway: the app loads the card form with this as its base URL. */
+    private function gatewayOrigin(): string
+    {
+        $parts = parse_url((string) config('mastercard.gateway'));
+
+        return ($parts['scheme'] ?? 'https') . '://' . ($parts['host'] ?? '')
+            . (isset($parts['port']) ? ':' . $parts['port'] : '') . '/';
+    }
+
     private function generateGatewayOrderId(): string
     {
-        // Human-readable but unique; MPGS reuses it across the 3-step flow.
+        // One per attempt. Also the unguessable {ref} of the public 3DS return URL.
         return 'KIP-SQ-' . strtoupper(Str::random(12));
     }
 
@@ -768,6 +1305,7 @@ class SquadOrderService
     {
         $session->load('cartItems.product');
         $items    = $session->cartItems;
+        $extras   = $this->pricing->extras($items);
         $subtotal = $items->sum(fn ($i) => $i->lineTotal());
 
         return [
@@ -779,6 +1317,8 @@ class SquadOrderService
                 'unit_price'  => $i->unit_price,
                 'line_total'  => $i->lineTotal(),
                 'member_id'   => $i->squad_member_id,
+                'note'        => $i->note,
+                'extras'      => $extras[$i->id] ?? [],
             ])->toArray(),
             'totals' => [
                 'subtotal'   => $subtotal,

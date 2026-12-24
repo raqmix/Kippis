@@ -4,10 +4,13 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Core\Models\SquadSession;
 use App\Http\Controllers\Controller;
+use App\Services\Squad\SquadPricing;
 use Illuminate\Http\JsonResponse;
 
 class SquadCartController extends Controller
 {
+    public function __construct(private SquadPricing $pricing) {}
+
     /** GET /api/v1/squad/{session}/cart */
     public function show(SquadSession $session): JsonResponse
     {
@@ -20,6 +23,7 @@ class SquadCartController extends Controller
         $session->load(['cartItems.product', 'cartItems.member.customer']);
 
         $items    = $session->cartItems;
+        $extras   = $this->pricing->extras($items);
         $subtotal = $items->sum(fn ($i) => $i->lineTotal());
 
         return apiSuccess([
@@ -32,7 +36,11 @@ class SquadCartController extends Controller
                     'quantity'    => $i->quantity,
                     'unit_price'  => $i->unit_price,
                     'line_total'  => $i->lineTotal(),
+                    'name'        => $i->name,
+                    'item_type'   => $i->item_type,
                     'modifiers'   => $i->modifiers,
+                    'configuration' => $i->configuration,
+                    'extras'      => $extras[$i->id] ?? [],
                     'note'        => $i->note,
                     'added_by'    => $i->member->nickname ?? null,
                     'member_id'   => $i->squad_member_id,

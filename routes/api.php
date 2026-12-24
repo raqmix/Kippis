@@ -148,6 +148,9 @@ Route::middleware('api.locale')->group(function () {
     Route::match(['get', 'post'], 'v1/payment/mastercard/3ds-return/{ref}', [
         \App\Http\Controllers\Api\V1\OrderController::class, 'handle3dsReturn',
     ]);
+    Route::match(['get', 'post'], 'v1/payment/mastercard/squad-3ds-return/{ref}', [
+        \App\Http\Controllers\Api\V1\SquadController::class, 'handle3dsReturn',
+    ]);
 
     // ==================== ORDERS APIs ====================
     Route::middleware('auth:api')->prefix('v1/orders')->group(function () {
