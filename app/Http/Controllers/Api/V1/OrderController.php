@@ -373,6 +373,28 @@ class OrderController extends Controller
             return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
         }
 
+        // Nothing is charged yet, so check the cart still costs what the
+        // customer agreed to. The price can move during the challenge: cart
+        // edited, promo ended, or the first-order offer used by another
+        // order. Not `amount_mismatch`: the apps read that as "already paid".
+        $cart = $this->cartRepository->findActiveCart($pending['customer_id']);
+        if ($cart && $cart->items->isNotEmpty()) {
+            $this->cartRepository->recalculate($cart);
+            $cart->refresh();
+        }
+        if (!$cart || $cart->items->isEmpty()
+            || number_format((float) $cart->total, 2, '.', '') !== $pending['amount']) {
+            Cache::forget('mpgs_pending_' . $ref);
+            Log::warning('3DS_RETURN_PRICE_CHANGED_NOT_CHARGED', [
+                'gateway_order_id' => $pending['gateway_order_id'] ?? null,
+                'customer_id'      => $pending['customer_id'] ?? null,
+                'agreed_amount'    => $pending['amount'] ?? null,
+                'cart_amount_now'  => $cart?->total,
+            ]);
+            $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=price_changed', ENT_QUOTES, 'UTF-8');
+            return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
+        }
+
         $result = $this->mastercardPayment->pay(
             $pending['gateway_order_id'],
             'pay_1',

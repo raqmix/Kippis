@@ -85,4 +85,37 @@ class Mastercard3dsReturnTest extends TestCase
         $this->post(self::URL)->assertSee('payment_error=session_expired', false);
         $this->assertDatabaseCount('orders', 0);
     }
+
+    public function test_price_changed_during_the_challenge_is_not_charged(): void
+    {
+        $this->mock(MastercardPaymentService::class)->shouldNotReceive('pay');
+        CartItem::sole()->update(['quantity' => 2]);
+
+        $this->post(self::URL)->assertSee('payment_error=price_changed', false);
+        $this->assertDatabaseCount('orders', 0);
+    }
+
+    public function test_first_order_offer_used_up_during_the_challenge_is_not_charged(): void
+    {
+        $cart = Cart::sole();
+        $cart->update(['platform' => 'mobile']);
+        $cart->recalculate();
+        $agreed = number_format((float) $cart->fresh()->total, 2, '.', '');
+        $this->assertSame('35.00', $agreed);
+        Cache::put('mpgs_pending_ord_test_1', ['amount' => $agreed] + Cache::get('mpgs_pending_ord_test_1'), now()->addMinutes(30));
+        $this->mock(MastercardPaymentService::class)->shouldNotReceive('pay');
+        Order::factory()->create(['customer_id' => $cart->customer_id, 'store_id' => $cart->store_id, 'status' => 'received']);
+
+        $this->post(self::URL)->assertSee('payment_error=price_changed', false);
+        $this->assertDatabaseCount('orders', 1);
+    }
+
+    public function test_cart_emptied_during_the_challenge_is_not_charged(): void
+    {
+        $this->mock(MastercardPaymentService::class)->shouldNotReceive('pay');
+        CartItem::query()->delete();
+
+        $this->post(self::URL)->assertSee('payment_error=price_changed', false);
+        $this->assertDatabaseCount('orders', 0);
+    }
 }
