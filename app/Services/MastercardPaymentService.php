@@ -80,7 +80,7 @@ class MastercardPaymentService
             Log::error('Mastercard INITIATE_AUTHENTICATION failed', ['status' => $statusCode, 'body' => $body]);
             return [
                 'success' => false, 'error' => 'INITIATE_AUTH_FAILED',
-                'message' => $body['error']['explanation'] ?? $body['error']['message'] ?? $e->getMessage(),
+                'message' => $body['error']['explanation'] ?? $body['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
             ];
         }
@@ -196,7 +196,7 @@ class MastercardPaymentService
             return [
                 'success' => false,
                 'error'   => 'AUTH_PAYER_FAILED',
-                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? $e->getMessage(),
+                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
             ];
         }
@@ -265,6 +265,9 @@ class MastercardPaymentService
      *   MPGS treats the payment as 3DS-authenticated (liability shift +
      *   avoids scheme-side BLOCKs). Pass null for Apple Pay (device auth
      *   substitutes for 3DS).
+     *
+     * A failure also carries `outcome`: 'declined' (no money moved) or
+     * 'unknown' (it may have: don't charge again).
      */
     public function pay(
         string $gatewayOrderId,
@@ -335,6 +338,7 @@ class MastercardPaymentService
                             ?? $responseBody['error']['message']
                             ?? ($gatewayCode ? "Payment {$gatewayCode}" : 'payment_gateway_error'),
                 'status'  => $isHttpOk ? 402 : $statusCode,
+                'outcome' => $this->failureOutcome($statusCode, $responseBody),
             ];
         } catch (RequestException $e) {
             $statusCode   = $e->hasResponse() ? $e->getResponse()->getStatusCode() : 502;
@@ -343,8 +347,9 @@ class MastercardPaymentService
             return [
                 'success' => false,
                 'error'   => 'PAY_FAILED',
-                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? $e->getMessage(),
+                'message' => $responseBody['error']['explanation'] ?? $responseBody['error']['message'] ?? 'payment_gateway_error',
                 'status'  => $statusCode,
+                'outcome' => $this->failureOutcome($e->hasResponse() ? $statusCode : null, $responseBody),
             ];
         }
     }
@@ -418,5 +423,31 @@ class MastercardPaymentService
                 'status'  => $statusCode,
             ];
         }
+    }
+
+    /**
+     * Did a failed PAY certainly not move money? Only a clear
+     * refusal counts; timeouts, 5xx and pending answers stay unknown.
+     *
+     * @param int|null $statusCode null when no HTTP answer came back
+     */
+    public function failureOutcome(?int $statusCode, mixed $body): string
+    {
+        if ($statusCode === null || ! is_array($body)) {
+            return 'unknown';
+        }
+
+        if ($statusCode >= 200 && $statusCode < 300) {
+            $code = (string) ($body['response']['gatewayCode'] ?? '');
+            $open = ['TIMED_OUT', 'UNKNOWN', 'PENDING', 'SUBMITTED', 'SYSTEM_ERROR', 'ACQUIRER_SYSTEM_ERROR', 'APPROVED_PENDING_SETTLEMENT'];
+
+            return ($body['result'] ?? null) === 'FAILURE' && ! in_array($code, $open, true) ? 'declined' : 'unknown';
+        }
+
+        $refused = $statusCode >= 400 && $statusCode < 500
+            && ! in_array($statusCode, [408, 409, 429], true)
+            && isset($body['error']);
+
+        return $refused ? 'declined' : 'unknown';
     }
 }

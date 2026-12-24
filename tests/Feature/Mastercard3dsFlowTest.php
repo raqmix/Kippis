@@ -106,4 +106,17 @@ class Mastercard3dsFlowTest extends TestCase
         $this->assertFalse($r['success']);
         $this->assertSame('CARD_AUTH_DECLINED', $r['error']);
     }
+
+    public function test_only_a_clear_refusal_counts_as_not_charged(): void
+    {
+        $service = new MastercardPaymentService();
+        $failure = fn (string $code) => ['result' => 'FAILURE', 'response' => ['gatewayCode' => $code]];
+
+        $this->assertSame('declined', $service->failureOutcome(201, $failure('DECLINED')));
+        $this->assertSame('declined', $service->failureOutcome(400, ['error' => ['cause' => 'INVALID_REQUEST']]));
+        $this->assertSame('unknown', $service->failureOutcome(201, $failure('TIMED_OUT')));
+        $this->assertSame('unknown', $service->failureOutcome(201, ['result' => 'PENDING']));
+        $this->assertSame('unknown', $service->failureOutcome(500, ['error' => []]));
+        $this->assertSame('unknown', $service->failureOutcome(null, null));
+    }
 }

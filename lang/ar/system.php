@@ -259,6 +259,7 @@ return [
 
     // Modifiers
     'modifier' => 'المعدل',
+    'special_instructions' => 'تعليمات خاصة',
     'modifiers' => 'المعدلات',
     'modifier_information' => 'معلومات المعدل',
     'type' => 'النوع',

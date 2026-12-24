@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Core\Enums\OrderStatus;
+use App\Core\Models\Customer;
 use App\Core\Models\FoodicsModifierOption;
 use App\Core\Models\PaymentMethod;
 use App\Core\Models\Store;
@@ -11,6 +12,7 @@ use App\Core\Repositories\OrderRepository;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\Api\V1\OrderResource;
 use App\Http\Resources\Api\V1\Support\FoodicsOptionList;
+use App\Services\CartPaymentClaim;
 use App\Services\CartService;
 use App\Services\MastercardPaymentService;
 use Barryvdh\DomPDF\Facade\Pdf;
@@ -106,17 +108,52 @@ class OrderController extends Controller
             $request->validate(['mastercard_session_id' => 'required|string|max:100']);
         }
 
-        // Lock the active cart for the duration of the flow so a
-        // concurrent /cart/sync, /cart/items, or duplicate checkout
-        // tap can't slip past the empty-check or recompute the total
-        // out from under us. The unwrapped pay() call still hits the
-        // gateway outside any DB lock — wrapping a 5–30s 3DS roundtrip
-        // in a row lock would block every other request from this
-        // customer — so the idempotency-key + post-pay re-check is
-        // what protects against double-charges.
-        $lockResult = DB::transaction(function () use ($customer) {
+        $cartId = $this->cartRepository->findActiveCartForWrite($customer->id)?->id;
+        if (! $cartId) {
+            return apiError('CART_EMPTY', 'cart_empty', 400);
+        }
+
+        $claim = CartPaymentClaim::take($cartId, $cacheKey);
+        if (! $claim) {
+            // The same attempt asking again gets 503, which the app reads as
+            // "no answer yet": it keeps the key and later gets the order.
+            return apiError(
+                'PAYMENT_IN_PROGRESS',
+                'payment_in_progress',
+                CartPaymentClaim::isHeldBy($cartId, $cacheKey) ? 503 : 409
+            );
+        }
+
+        try {
+            // The first request with this key may have finished just now.
+            if ($cacheKey && $cached = Cache::get($cacheKey)) {
+                return response()->json($cached['body'], $cached['status']);
+            }
+
+            return $this->checkoutClaimedCart($request, $customer, $paymentMethod, $claim, $cartId, $idempotencyKey, $cacheKey);
+        } finally {
+            $claim->close();
+        }
+    }
+
+    private function checkoutClaimedCart(
+        Request $request,
+        Customer $customer,
+        PaymentMethod $paymentMethod,
+        CartPaymentClaim $claim,
+        int $cartId,
+        ?string $idempotencyKey,
+        ?string $cacheKey
+    ): JsonResponse {
+        // Lock the cart row while its total is recomputed, so a concurrent
+        // /cart/sync or /cart/items can't slip past the empty-check. The
+        // gateway is called outside any DB lock (a 5–30s roundtrip would
+        // block every other request from this customer); the payment claim
+        // is what protects against double-charges.
+        $lockResult = DB::transaction(function () use ($customer, $cartId) {
             $cart = $this->cartRepository->findActiveCart($customer->id);
-            if (!$cart || $cart->items->isEmpty()) {
+            // Another id: this cart was paid for just before we claimed it.
+            if (!$cart || $cart->id !== $cartId || $cart->items->isEmpty()) {
                 return ['error' => 'CART_EMPTY'];
             }
             \App\Core\Models\Cart::query()
@@ -132,7 +169,7 @@ class OrderController extends Controller
         }
 
         $cart = $this->cartRepository->findActiveCart($customer->id);
-        if (!$cart || $cart->items->isEmpty()) {
+        if (!$cart || $cart->id !== $cartId || $cart->items->isEmpty()) {
             return apiError('CART_EMPTY', 'cart_empty', 400);
         }
 
@@ -173,7 +210,7 @@ class OrderController extends Controller
         }
 
         if ($paymentMethod->code === 'card') {
-            $gatewayOrderId = 'ord_' . $customer->id . '_' . time();
+            $gatewayOrderId = 'ord_' . $customer->id . '_' . time() . '_' . bin2hex(random_bytes(3));
             $amount         = number_format((float) $cart->total, 2, '.', '');
             $currency       = config('mastercard.currency', 'EGP');
             $sessionId      = $request->input('mastercard_session_id');
@@ -215,6 +252,7 @@ class OrderController extends Controller
                     // Store pending payment data so we can complete it after 3DS redirect
                     Cache::put('mpgs_pending_' . $gatewayOrderId, [
                         'customer_id'       => $customer->id,
+                        'cart_id'           => $cart->id,
                         'payment_method_id' => $paymentMethod->id,
                         'store_id'          => $request->input('store_id') ?? $cart->store_id,
                         'session_id'        => $sessionId,
@@ -252,8 +290,8 @@ class OrderController extends Controller
             // preceding AUTHENTICATE_PAYER transaction id so MPGS
             // treats the PAY as 3DS-authenticated (frictionless still
             // counts) and doesn't scheme-block for missing 3DS.
-            $result = $this->mastercardPayment->pay(
-                $gatewayOrderId, 'pay_1', $amount, $currency, $sessionId, $authTransactionId
+            $result = $this->charge(
+                $claim, $gatewayOrderId, 'pay_1', $amount, $currency, $sessionId, $authTransactionId
             );
             if (!($result['success'] ?? false)) {
                 return apiError(
@@ -271,13 +309,13 @@ class OrderController extends Controller
             // order.walletProvider = APPLE_PAY). Device authentication
             // satisfies 3DS liability shift, so we skip INITIATE_AUTH /
             // AUTHENTICATE_PAYER and go straight to PAY.
-            $gatewayOrderId = 'apay_' . $customer->id . '_' . time();
+            $gatewayOrderId = 'apay_' . $customer->id . '_' . time() . '_' . bin2hex(random_bytes(3));
             $amount         = number_format((float) $cart->total, 2, '.', '');
             $currency       = config('mastercard.currency', 'EGP');
             $sessionId      = $request->input('mastercard_session_id');
 
-            $result = $this->mastercardPayment->pay(
-                $gatewayOrderId, 'pay_1', $amount, $currency, $sessionId
+            $result = $this->charge(
+                $claim, $gatewayOrderId, 'pay_1', $amount, $currency, $sessionId
             );
             if (!($result['success'] ?? false)) {
                 return apiError(
@@ -299,8 +337,7 @@ class OrderController extends Controller
             $storeId,
             $gatewayOrderId ?? null
         );
-
-        $this->cartRepository->abandon($cart);
+        $claim->settled();
 
         $body = [
             'success' => true,
@@ -315,6 +352,47 @@ class OrderController extends Controller
             Cache::put($cacheKey, ['body' => $body, 'status' => 201], now()->addMinutes(30));
         }
         return response()->json($body, 201);
+    }
+
+    /**
+     * PAY, and tell the claim what became of it. Without a clear yes or no
+     * from the gateway the money may have moved, so the claim stays.
+     */
+    private function charge(
+        CartPaymentClaim $claim,
+        string $gatewayOrderId,
+        string $transactionId,
+        string $amount,
+        string $currency,
+        string $sessionId,
+        ?string $authTransactionId = null
+    ): array {
+        $claim->chargeStarted($gatewayOrderId);
+
+        try {
+            $result = $this->mastercardPayment->pay(
+                $gatewayOrderId, $transactionId, $amount, $currency, $sessionId, $authTransactionId
+            );
+        } catch (\Throwable $e) {
+            Log::error('Mastercard Pay: no answer', ['gateway_order_id' => $gatewayOrderId, 'error' => $e->getMessage()]);
+            $result = ['success' => false, 'outcome' => 'unknown'];
+        }
+
+        if ($result['success'] ?? false) {
+            return $result;
+        }
+
+        // Without credentials no request was sent.
+        if (($result['outcome'] ?? 'unknown') === 'declined' || ($result['error'] ?? '') === 'PAYMENT_CONFIG_MISSING') {
+            $claim->settled();
+
+            return $result;
+        }
+
+        return [
+            'success' => false, 'outcome' => 'unknown',
+            'error' => 'PAYMENT_UNCONFIRMED', 'message' => 'payment_unconfirmed', 'status' => 502,
+        ];
     }
 
     /**
@@ -373,11 +451,35 @@ class OrderController extends Controller
             return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
         }
 
+        $cart = $this->cartRepository->findActiveCart($pending['customer_id']);
+        $claim = $cart ? CartPaymentClaim::take($cart->id) : null;
+        if ($cart && ! $claim) {
+            // Another payment for this cart is running. Not `order_failed`:
+            // the apps read that as "already paid".
+            Log::warning('3DS_RETURN_PAYMENT_IN_PROGRESS_NOT_CHARGED', ['gateway_order_id' => $ref, 'cart_id' => $cart->id]);
+            $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=payment_in_progress', ENT_QUOTES, 'UTF-8');
+            return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
+        }
+
+        try {
+            return $this->chargeAfter3ds($ref, $pending, $frontendUrl, $claim, $cart?->id);
+        } finally {
+            $claim?->close();
+        }
+    }
+
+    private function chargeAfter3ds(string $ref, array $pending, string $frontendUrl, ?CartPaymentClaim $claim, ?int $cartId): \Symfony\Component\HttpFoundation\Response
+    {
         // Nothing is charged yet, so check the cart still costs what the
         // customer agreed to. The price can move during the challenge: cart
         // edited, promo ended, or the first-order offer used by another
         // order. Not `amount_mismatch`: the apps read that as "already paid".
-        $cart = $this->cartRepository->findActiveCart($pending['customer_id']);
+        // It must also be the claimed cart, and the one the challenge was
+        // started for (entries saved before this check have no cart_id).
+        $cart = $claim ? $this->cartRepository->findActiveCart($pending['customer_id']) : null;
+        if ($cart && ($cart->id !== $cartId || $cart->id !== ($pending['cart_id'] ?? $cart->id))) {
+            $cart = null;
+        }
         if ($cart && $cart->items->isNotEmpty()) {
             $this->cartRepository->recalculate($cart);
             $cart->refresh();
@@ -395,7 +497,8 @@ class OrderController extends Controller
             return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
         }
 
-        $result = $this->mastercardPayment->pay(
+        $result = $this->charge(
+            $claim,
             $pending['gateway_order_id'],
             'pay_1',
             $pending['amount'],
@@ -406,7 +509,8 @@ class OrderController extends Controller
 
         if (!($result['success'] ?? false)) {
             Cache::forget('mpgs_pending_' . $ref);
-            $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=payment_failed', ENT_QUOTES, 'UTF-8');
+            $code = ($result['outcome'] ?? '') === 'unknown' ? 'payment_unconfirmed' : 'payment_failed';
+            $url = htmlspecialchars($frontendUrl . '/checkout?payment_error=' . $code, ENT_QUOTES, 'UTF-8');
             return response('<html><head></head><body><script>window.top.location.href="' . $url . '"</script></body></html>', 200, ['Content-Type' => 'text/html']);
         }
 
@@ -458,9 +562,8 @@ class OrderController extends Controller
             $pending['store_id'],
             $pending['gateway_order_id']
         );
+        $claim->settled();
         Cache::put('mpgs_done_' . $ref, $order->id, now()->addMinutes(30));
-
-        $this->cartRepository->abandon($cart);
         Cache::forget('mpgs_pending_' . $ref);
 
         // Use window.top so the redirect breaks out of the 3DS iframe on the frontend.
