@@ -269,6 +269,7 @@ class CupCardTest extends TestCase
 
     public function test_checkout_copies_the_card_discount_to_the_order(): void
     {
+        $this->travelTo(now('Africa/Cairo')->setTime(14, 0)); // branches are closed at night
         $payment = \App\Core\Models\PaymentMethod::create(['name' => 'Cash', 'code' => 'cash', 'is_active' => true]);
         $this->stamps(4);
         $this->cartWith([[$this->product(100), 1]]);

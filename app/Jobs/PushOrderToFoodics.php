@@ -19,6 +19,7 @@ use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 /**
  * Pushes a freshly-created Kippis order to Foodics POS.
@@ -185,6 +186,21 @@ class PushOrderToFoodics implements ShouldQueue
     }
 
     /**
+     * Customer note for the kitchen ticket. Kippis accepts 1000 characters;
+     * Foodics documents no limit, and a rejected note would lose the whole
+     * order, so cut at 255 and say so. The order keeps the full note.
+     */
+    private static function kitchenNote(mixed $note): ?string
+    {
+        $note = is_string($note) ? trim($note) : '';
+        if ($note === '') {
+            return null;
+        }
+
+        return Str::length($note) <= 255 ? $note : Str::substr($note, 0, 240) . '... [NOTE CUT]';
+    }
+
+    /**
      * Build the JSON body Foodics expects for POST /v5/orders.
      * Field names follow Foodics v5 documented conventions; the single
      * mapping site keeps it easy to adjust when the API surface drifts.
@@ -232,7 +248,9 @@ class PushOrderToFoodics implements ShouldQueue
                 'quantity' => (int) ($line['quantity'] ?? 1),
                 'unit_price' => max(0.0, $unitPrice),
                 'options' => $options,
-                'notes' => $line['note'] ?? null,
+                // `kitchen_notes` is the product-line field in the v5 Postman
+                // collection; lines have no `notes` field.
+                'kitchen_notes' => self::kitchenNote($line['note'] ?? null),
             ];
         }
 
