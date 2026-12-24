@@ -113,6 +113,10 @@ class PruneDataCommand extends Command
                 ->delete();
             DB::table('carts')->whereIn('customer_id', $ids)->delete();
 
+            // Squad payments are kept (other members paid too); only the
+            // person is removed from them.
+            DB::table('squad_members')->whereIn('customer_id', $ids)->update(['nickname' => null]);
+
             Customer::onlyTrashed()->whereIn('id', $ids)->forceDelete();
         }
 

@@ -130,6 +130,12 @@ class SquadPayment extends Model
         return in_array($this->gateway_stage, self::IN_FLIGHT_STAGES, true);
     }
 
+    /** The last try to send the money back failed; it is still owed. */
+    public function refundFailed(): bool
+    {
+        return $this->isPaid() && $this->gateway_stage === self::STAGE_REFUND_FAILED;
+    }
+
     /** The money was taken and is on its way back (or must be sent back). */
     public function awaitsRefund(): bool
     {

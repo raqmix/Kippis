@@ -12,7 +12,7 @@ class SquadSession extends Model
     protected $fillable = [
         'host_id', 'store_id', 'invite_code', 'status',
         'locked_at', 'order_id', 'expires_at',
-        'payment_deadline_at', 'payment_method',
+        'payment_deadline_at', 'payment_method', 'payment_review_at',
     ];
 
     protected function casts(): array
@@ -21,6 +21,7 @@ class SquadSession extends Model
             'locked_at'           => 'datetime',
             'expires_at'          => 'datetime',
             'payment_deadline_at' => 'datetime',
+            'payment_review_at'   => 'datetime',
         ];
     }
 
@@ -52,6 +53,22 @@ class SquadSession extends Model
     public function payments(): HasMany
     {
         return $this->hasMany(SquadPayment::class);
+    }
+
+    /**
+     * {id, name} for the API. The account may be deleted (then the name
+     * they used in the squad is shown) or already erased (then null).
+     */
+    public function hostSummary(): ?array
+    {
+        if ($this->host_id === null) {
+            return null;
+        }
+
+        return [
+            'id'   => $this->host_id,
+            'name' => $this->host?->name ?? $this->members->firstWhere('is_host', true)?->nickname ?? '',
+        ];
     }
 
     public function isExpired(): bool
@@ -109,6 +126,30 @@ class SquadSession extends Model
         return $this->payments()
             ->whereIn('status', [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING])
             ->whereIn('gateway_stage', SquadPayment::IN_FLIGHT_STAGES)
+            ->exists();
+    }
+
+    /** Payment ended (or, without a deadline, the squad expired) more than $minutes ago. */
+    public function paymentEndedMoreThan(int $minutes): bool
+    {
+        return ($this->payment_deadline_at ?? $this->expires_at)->lt(now()->subMinutes($minutes));
+    }
+
+    /**
+     * A member was charged, or may have been: paid shares, charges without
+     * an answer, and attempts from before KIP-42 (no stage was recorded).
+     */
+    public function mayHoldMoney(): bool
+    {
+        return $this->payments()
+            ->where('share_piasters', '>', 0)
+            ->where(fn ($q) => $q
+                ->where('status', SquadPayment::STATUS_PAID)
+                ->orWhereIn('gateway_stage', SquadPayment::IN_FLIGHT_STAGES)
+                ->orWhere(fn ($old) => $old
+                    ->where('status', SquadPayment::STATUS_PAYING)
+                    ->whereNull('gateway_stage')
+                    ->whereNotNull('gateway_order_id')))
             ->exists();
     }
 
