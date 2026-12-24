@@ -11,9 +11,11 @@ use App\Core\Models\SquadSession;
 use App\Core\Repositories\LoyaltyWalletRepository;
 use App\Core\Services\ActivityLogService;
 use App\Services\MastercardPaymentService;
+use App\Services\Kiosk\TerminalPaymentService;
 use App\Services\SpendRewardService;
 use App\Services\Squad\SquadPaymentRefunder;
 use App\Support\Money;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
@@ -32,6 +34,40 @@ class RefundService
      * Allowed statuses: 'received', 'pending_payment'
      */
     public function void(Order $order, Admin $admin, string $reason): Refund
+    {
+        if (! $order->isTerminalOrder()) {
+            return $this->voidOrder($order, $admin, $reason);
+        }
+
+        // Kiosk card terminal (KIP-43): hold the order row, so a payment
+        // result and this void cannot cross. No gateway call happens here.
+        return DB::transaction(function () use ($order, $admin, $reason) {
+            Order::withTrashed()->whereKey($order->id)->lockForUpdate()->first();
+            $order->refresh();
+            $this->guardTerminalMoney($order);
+
+            $unpaid = $order->status === 'pending_payment';
+            $refund = $this->voidOrder($order, $admin, $reason, nothingPaid: $unpaid);
+            if ($unpaid) {
+                app(TerminalPaymentService::class)->givePromoUseBack($order);
+            }
+
+            return $refund;
+        });
+    }
+
+    /** The card was read by the terminal, so only the terminal can give the money back. */
+    private function guardTerminalMoney(Order $order): void
+    {
+        if ($order->hasUnresolvedTerminalPayment()) {
+            throw new \DomainException('A card payment on the kiosk terminal has no clear answer yet. Check the terminal and close it on the kiosk first.');
+        }
+        if ($order->isPaidOnTerminal() || $order->hasTerminalCardMoney()) {
+            throw new \DomainException('This order was paid on the kiosk card terminal. Refund the card on the payment terminal; it cannot be done from here.');
+        }
+    }
+
+    private function voidOrder(Order $order, Admin $admin, string $reason, bool $nothingPaid = false): Refund
     {
         if (! in_array($order->status, ['received', 'pending_payment'], true)) {
             throw new \DomainException('Order cannot be voided in its current status.');
@@ -68,7 +104,7 @@ class RefundService
             'order_id'          => $order->id,
             'admin_id'          => $admin->id,
             'type'              => 'void',
-            'amount'            => Money::toPiasters((float) $order->total),
+            'amount'            => $nothingPaid ? 0 : Money::toPiasters((float) $order->total),
             'reason'            => $reason,
             'status'            => $status,
             'gateway_reference' => $gatewayReference,
@@ -83,15 +119,17 @@ class RefundService
             // awarded points. Calling deductLoyaltyPoints() would drive the
             // wallet negative against unrelated past earnings (#25).
 
-            PaymentTransaction::create([
-                'order_id'          => $order->id,
-                'type'              => 'void',
-                'amount'            => Money::toPiasters((float) $order->total),
-                'gateway'           => $order->payment_method === 'cash' ? 'cash' : 'mastercard',
-                'gateway_reference' => $gatewayReference,
-                'gateway_status'    => 'voided',
-                'gateway_response'  => $gatewayResponse,
-            ]);
+            if (! $nothingPaid) {
+                PaymentTransaction::create([
+                    'order_id'          => $order->id,
+                    'type'              => 'void',
+                    'amount'            => Money::toPiasters((float) $order->total),
+                    'gateway'           => $order->payment_method === 'cash' ? 'cash' : 'mastercard',
+                    'gateway_reference' => $gatewayReference,
+                    'gateway_status'    => 'voided',
+                    'gateway_response'  => $gatewayResponse,
+                ]);
+            }
         }
 
         $this->activityLog->log(ActivityAction::UPDATE, $order, ['status' => $order->getOriginal('status')], ['status' => 'voided', 'refund_id' => $refund->id], $admin->id);
@@ -139,6 +177,8 @@ class RefundService
 
     private function issueRefund(Order $order, Admin $admin, string $type, int $amountPiasters, string $reason): Refund
     {
+        $this->guardTerminalMoney($order);
+
         $gatewayReference = null;
         $gatewayResponse  = null;
         $status           = 'completed';

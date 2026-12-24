@@ -8,6 +8,7 @@ use App\Events\MonthlyDrawEntered;
 use App\Events\OrderStatusUpdated;
 use App\Jobs\RefundCancelledSquadOrder;
 use App\Services\AppOffer\AppOffer;
+use App\Services\Kiosk\TerminalPaymentService;
 use App\Services\Loyalty\OrderStreakService;
 use App\Services\Loyalty\PointsEarning;
 use App\Services\ReferralService;
@@ -35,6 +36,12 @@ class OrderObserver
         // members of a cancelled squad order their refund.
         if ($order->status === 'cancelled' && $oldStatus !== 'cancelled') {
             $this->refundSquadShares($order);
+        }
+
+        // Same for a card paid on the kiosk terminal: only the terminal can
+        // give that money back, so somebody must be told.
+        if (in_array($order->status, ['cancelled', 'voided'], true) && $oldStatus !== $order->status) {
+            $this->flagTerminalMoney($order);
         }
 
         // Broadcast status change whenever status transitions
@@ -185,6 +192,19 @@ class OrderObserver
             }
         } catch (\Throwable $e) {
             Log::critical('SQUAD_REFUND_NOT_STARTED', ['order_id' => $order->id, 'error' => $e->getMessage()]);
+        }
+    }
+
+    private function flagTerminalMoney(Order $order): void
+    {
+        if (! $order->isTerminalOrder()) {
+            return;
+        }
+
+        try {
+            app(TerminalPaymentService::class)->flagMoneyOfClosedOrder($order);
+        } catch (\Throwable $e) {
+            Log::critical('KIOSK_TERMINAL_REFUND_NOT_FLAGGED', ['order_id' => $order->id, 'error' => $e->getMessage()]);
         }
     }
 

@@ -45,6 +45,7 @@ class RecentOrdersWidget extends BaseWidget
                         'ready' => 'primary',
                         'completed' => 'success',
                         'cancelled' => 'danger',
+                        default => 'gray', // pending_payment, voided
                     })
                     ->sortable(),
                 Tables\Columns\TextColumn::make('total')

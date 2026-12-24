@@ -69,13 +69,7 @@ class ViewOrder extends ViewRecord
                         ])
                         ->required(),
                 ])
-                ->action(function (array $data) {
-                    $this->record->update(['status' => $data['status']]);
-                    \Filament\Notifications\Notification::make()
-                        ->title(__('system.status_updated'))
-                        ->success()
-                        ->send();
-                }),
+                ->action(fn (array $data) => OrderResource::updateStatus($this->record, $data['status'])),
 
             Actions\Action::make('void_order')
                 ->label(__('system.void_order'))

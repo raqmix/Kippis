@@ -21,6 +21,9 @@ class Order extends Model
         return OrderFactory::new();
     }
 
+    /** payment_channel of an order paid on the card terminal next to the kiosk (KIP-43). */
+    public const CHANNEL_TERMINAL = 'terminal';
+
     protected $fillable = [
         'store_id',
         'channel_id',
@@ -32,6 +35,7 @@ class Order extends Model
         'discount',
         'payment_method',
         'payment_method_id',
+        'payment_channel',
         'pos_code',
         'pickup_code',
         'idempotency_key',
@@ -135,6 +139,65 @@ class Order extends Model
     public function refunds(): HasMany
     {
         return $this->hasMany(Refund::class);
+    }
+
+    /** The payment record needs its order: such an order can only be soft-deleted. */
+    protected static function booted(): void
+    {
+        static::forceDeleting(fn (Order $order) => $order->terminalPayments()->exists() ? false : null);
+    }
+
+    /** Every attempt to take this order's money on the kiosk's card terminal. */
+    public function terminalPayments(): HasMany
+    {
+        return $this->hasMany(KioskTerminalPayment::class);
+    }
+
+    public function isTerminalOrder(): bool
+    {
+        return $this->payment_channel === self::CHANNEL_TERMINAL;
+    }
+
+    /** Approved money that belongs to this order (not money that must go back). */
+    public function isPaidOnTerminal(): bool
+    {
+        return $this->isTerminalOrder() && $this->terminalPayments()
+            ->where('status', KioskTerminalPayment::APPROVED)
+            ->where('needs_refund', false)
+            ->exists();
+    }
+
+    /**
+     * The customer's card was charged on the terminal, even if that money is
+     * marked to go back. An unpaid order (wrong amount approved) and one moved
+     * to cash are not: there the order itself has no card money.
+     */
+    public function hasTerminalCardMoney(): bool
+    {
+        return $this->isTerminalOrder()
+            && $this->payment_method !== 'cash'
+            && $this->status !== 'pending_payment'
+            && $this->terminalPayments()->where('status', KioskTerminalPayment::APPROVED)->exists();
+    }
+
+    /** An attempt is running or ended without a clear answer: the money may have moved. */
+    public function hasUnresolvedTerminalPayment(): bool
+    {
+        return $this->isTerminalOrder() && $this->terminalPayments()
+            ->whereIn('status', KioskTerminalPayment::UNRESOLVED)
+            ->exists();
+    }
+
+    /**
+     * For sales figures: leave out kiosk card orders nobody paid for. Also
+     * takes a plain query on the orders table.
+     */
+    public static function withoutUnpaidTerminal($query)
+    {
+        return $query->where(fn ($q) => $q
+            ->whereNull('orders.payment_channel')
+            ->orWhere('orders.payment_channel', '!=', self::CHANNEL_TERMINAL)
+            ->orWhereNotIn('orders.status', ['pending_payment', 'voided']));
     }
 
     public function rating(): \Illuminate\Database\Eloquent\Relations\HasOne

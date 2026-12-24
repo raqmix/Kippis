@@ -10,6 +10,7 @@ use App\Core\Models\PromoCode;
 use App\Core\Models\PromoCodeUsage;
 use App\Events\OrderCreated;
 use App\Exceptions\AppOnlyProductException;
+use App\Http\Exceptions\ApiException;
 use App\Services\MixPriceCalculator;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
@@ -256,6 +257,28 @@ class OrderRepository
         ?string $posCode = null,
         ?string $idempotencyKey = null
     ): Order {
+        return $this->createKioskOrder($storeId, $items, $paymentMethodCode, $promoCode, $posCode, $idempotencyKey);
+    }
+
+    /**
+     * Same, for a card payment on the terminal next to the kiosk (KIP-43).
+     * The order waits as pending_payment and OrderCreated is NOT fired:
+     * TerminalPaymentService does that once the money is approved.
+     */
+    public function createForTerminal(int $storeId, array $items, ?string $promoCode, string $idempotencyKey): Order
+    {
+        return $this->createKioskOrder($storeId, $items, 'card', $promoCode, null, $idempotencyKey, terminal: true);
+    }
+
+    private function createKioskOrder(
+        int $storeId,
+        array $items,
+        string $paymentMethodCode,
+        ?string $promoCode,
+        ?string $posCode,
+        ?string $idempotencyKey,
+        bool $terminal = false
+    ): Order {
         $paymentMethod = PaymentMethod::where('code', $paymentMethodCode)->first();
         if (!$paymentMethod) {
             throw new \InvalidArgumentException("Invalid payment method: {$paymentMethodCode}");
@@ -300,10 +323,13 @@ class OrderRepository
         }
 
         $total = round($subtotal - $discount, 2);
+        if ($terminal && $total <= 0) {
+            throw new ApiException('TERMINAL_ZERO_TOTAL', 'terminal_zero_total', 422);
+        }
 
         // For cash payments with POS code, set status to pending_payment
         // Order will be updated to 'received' when cashier confirms payment
-        $status = ($paymentMethodCode === 'cash' && $posCode) ? 'pending_payment' : 'received';
+        $status = (($paymentMethodCode === 'cash' && $posCode) || $terminal) ? 'pending_payment' : 'received';
 
         $pickupCode = $this->generatePickupCode();
 
@@ -320,7 +346,8 @@ class OrderRepository
             $snapshotItems,
             $items,
             $promoCodeModel,
-            $idempotencyKey
+            $idempotencyKey,
+            $terminal
         ) {
             $order = Order::create([
                 'store_id' => $storeId,
@@ -341,7 +368,7 @@ class OrderRepository
                 'promo_code_id' => $promoCodeModel?->id,
                 'promo_discount' => $discount,
                 'platform' => \App\Support\ClientPlatform::KIOSK,
-            ]);
+            ] + ($terminal ? ['payment_channel' => Order::CHANNEL_TERMINAL] : []));
 
             // Increment promo code usage count (for guest orders, don't track customer usage)
             if ($promoCodeModel) {
@@ -349,7 +376,9 @@ class OrderRepository
             }
 
             // Dispatch event for real-time notification
-            event(new OrderCreated($order));
+            if (! $terminal) {
+                event(new OrderCreated($order));
+            }
 
             return $order;
         });

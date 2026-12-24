@@ -28,13 +28,15 @@ class TopStoresWidget extends BaseWidget
                         $query->selectRaw('COUNT(*)')
                             ->from('orders')
                             ->whereColumn('orders.store_id', 'stores.id')
-                            ->where('orders.status', '!=', 'cancelled');
+                            ->where('orders.status', '!=', 'cancelled')
+                            ->tap(Order::withoutUnpaidTerminal(...));
                     }, 'total_orders')
                     ->selectSub(function ($query) {
                         $query->selectRaw('COALESCE(SUM(total), 0)')
                             ->from('orders')
                             ->whereColumn('orders.store_id', 'stores.id')
-                            ->where('orders.status', '!=', 'cancelled');
+                            ->where('orders.status', '!=', 'cancelled')
+                            ->tap(Order::withoutUnpaidTerminal(...));
                     }, 'total_revenue')
                     ->orderByDesc('total_revenue')
                     ->limit(10)

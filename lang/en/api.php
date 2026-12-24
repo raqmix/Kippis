@@ -87,4 +87,15 @@ return [
     'payment_in_progress' => 'A payment for this cart is already being processed. Please wait a few minutes and check your orders before you try again.',
     'payment_unconfirmed' => 'We couldn\'t confirm your payment with the bank. Check your orders before you try again, or contact us.',
     'payment_gateway_error' => 'We couldn\'t reach the bank. Please try again.',
+
+    // Kiosk card terminal
+    'terminal_disabled' => 'Card payment on the terminal is not available here.',
+    'terminal_needs_card' => 'Payment on the terminal needs the card payment method.',
+    'terminal_zero_total' => 'This order has nothing to pay by card.',
+    'idempotency_key_required' => 'The Idempotency-Key header is required.',
+    'order_already_paid' => 'This order is already paid.',
+    'payment_unresolved' => 'A card payment for this order has no clear answer yet. Check the terminal first.',
+    'order_not_payable' => 'This order can no longer be paid here.',
+    'attempt_not_found' => 'Payment attempt not found.',
+    'attempt_id_in_use' => 'This attempt id belongs to another order.',
 ];

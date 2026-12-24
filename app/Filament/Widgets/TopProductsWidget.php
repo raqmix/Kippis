@@ -81,6 +81,7 @@ class TopProductsWidget extends BaseWidget
 
         // Get all orders with items_snapshot in a single query
         $orders = Order::where('status', '!=', 'cancelled')
+            ->tap(Order::withoutUnpaidTerminal(...))
             ->select('id', 'items_snapshot')
             ->get();
 

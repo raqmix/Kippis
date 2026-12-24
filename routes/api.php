@@ -273,6 +273,19 @@ Route::middleware('api.locale')->group(function () {
         // Orders
         Route::post('/orders/checkout', [\App\Http\Controllers\Api\V1\Kiosk\KioskOrderController::class, 'checkout']);
 
+        // Card terminal next to the kiosk (KIP-43)
+        Route::get('/terminal', [\App\Http\Controllers\Api\V1\Kiosk\KioskTerminalPaymentController::class, 'config']);
+        Route::prefix('/orders/{id}')->whereNumber('id')->controller(\App\Http\Controllers\Api\V1\Kiosk\KioskTerminalPaymentController::class)->group(function () {
+            Route::post('/terminal-attempts', 'start');
+            // KioskAuth lets these through for a store that was switched off.
+            Route::name('kiosk.open-payment.')->group(function () {
+                Route::post('/terminal-attempts/{attemptId}/result', 'result')->name('result');
+                Route::get('/payment', 'show')->name('show');
+                Route::post('/payment/pay-at-cashier', 'payAtCashier')->name('pay-at-cashier');
+                Route::post('/payment/cancel', 'cancel')->name('cancel');
+            });
+        });
+
         // Payment Methods
         Route::get('/payment-methods', [\App\Http\Controllers\Api\V1\Kiosk\KioskPaymentMethodController::class, 'index']);
         Route::get('/payment-methods/{id}', [\App\Http\Controllers\Api\V1\Kiosk\KioskPaymentMethodController::class, 'show']);

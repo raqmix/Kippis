@@ -41,8 +41,13 @@ class KioskAuth
             ], 404);
         }
 
+        // A store switched off while a customer pays on the card terminal
+        // (KIP-43): the kiosk must still be able to report and close that
+        // order. The API key check below always applies.
+        $finishingPayment = $request->routeIs('kiosk.open-payment.*');
+
         // Check if store is active
-        if (!$store->is_active) {
+        if (!$store->is_active && !$finishingPayment) {
             return response()->json([
                 'success' => false,
                 'error' => 'STORE_INACTIVE',
@@ -51,7 +56,7 @@ class KioskAuth
         }
 
         // Check if store receives online orders
-        if (!$store->receive_online_orders) {
+        if (!$store->receive_online_orders && !$finishingPayment) {
             return response()->json([
                 'success' => false,
                 'error' => 'STORE_NOT_ACCEPTING_ORDERS',
