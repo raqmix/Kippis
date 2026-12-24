@@ -12,11 +12,14 @@ use App\Core\Models\PromoCode;
 use App\Core\Models\Refund;
 use App\Core\Models\Store;
 use App\Events\OrderCreated;
+use App\Filament\Resources\OrderResource;
+use App\Filament\Resources\OrderResource\Pages\ListOrders;
 use App\Filament\Resources\OrderResource\Pages\ViewOrder;
 use App\Integrations\Foodics\Services\FoodicsAuthService;
 use App\Integrations\Foodics\Services\FoodicsClient;
 use App\Jobs\PushOrderToFoodics;
 use App\Services\RefundService;
+use Filament\Actions\Testing\TestAction;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
@@ -432,9 +435,8 @@ class KioskTerminalPaymentTest extends TestCase
         $this->start($order, 'not-a-uuid')->assertStatus(422);
         $this->start($order, null, '4111111111111111')->assertStatus(422);
         $this->answer($order, $attempt, 'maybe')->assertStatus(422);
-        foreach (['42424', '424', '4111111111111111', 'abcd'] as $last4) {
-            $this->answer($order, $attempt, 'declined', ['card_last4' => $last4])->assertStatus(422);
-        }
+        $this->answer($order, $attempt, 'approved', ['source' => 'nobody'])->assertStatus(422);
+        $this->answer($order, $attempt, 'approved', ['amount' => 'forty'])->assertStatus(422);
         $this->assertError($this->answer($order, (string) Str::uuid(), 'approved'), 404, 'ATTEMPT_NOT_FOUND');
         $this->assertError($this->start($this->order(), $attempt), 409, 'ATTEMPT_ID_IN_USE');
 
@@ -771,6 +773,215 @@ class KioskTerminalPaymentTest extends TestCase
         Livewire::test(ViewOrder::class, ['record' => $order->id])
             ->callAction('refund_order', ['type' => 'full', 'reason' => 'x'])->assertNotified(__('system.refund_not_allowed'));
         $this->assertSame(['completed', 'none'], [$order->fresh()->status, $order->fresh()->refund_status]);
+    }
+
+    // ----- review findings ------------------------------------------------
+
+    #[DataProvider('storeSwitches')]
+    public function test_a_store_switched_off_mid_payment_can_still_finish_it(string $switch): void
+    {
+        $this->fakeFoodics();
+        [$paid, $cash, $gone] = [$this->order(), $this->order(), $this->order()];
+        $attempt = $this->attempt($paid);
+        $this->store->update([$switch => false]);
+
+        $this->kiosk('GET', "/orders/{$paid->id}/payment")->assertOk()->assertJsonPath('data.state', 'unresolved');
+        $this->answer($paid, $attempt, 'approved')->assertOk()->assertJsonPath('data.state', 'paid');
+        $this->pay($cash, 'pay-at-cashier')->assertOk()->assertJsonPath('data.state', 'cashier');
+        $this->pay($gone, 'cancel')->assertOk()->assertJsonPath('data.state', 'cancelled');
+
+        $this->checkout()->assertStatus(403);
+        $this->start($paid)->assertStatus(403);
+        $this->kiosk('GET', '/terminal')->assertStatus(403);
+        // The key is still checked.
+        $this->apiKeys[$this->store->id] = 'wrong';
+        $this->kiosk('GET', "/orders/{$paid->id}/payment")->assertStatus(401);
+        $this->answer($paid, $attempt, 'approved')->assertStatus(401);
+    }
+
+    public static function storeSwitches(): array
+    {
+        return ['no online orders' => ['receive_online_orders'], 'inactive' => ['is_active']];
+    }
+
+    #[DataProvider('closers')]
+    public function test_cancelling_a_paid_order_flags_its_money_once(string $how, string $status): void
+    {
+        $order = $this->order();
+        $attempt = $this->attempt($order);
+        Http::fake([
+            '*/orders/fd-order-1' => Http::response(['data' => ['id' => 'fd-order-1', 'status' => 7]]),
+            '*' => Http::response(['data' => ['id' => 'fd-order-1', 'check_number' => 4242]]),
+        ]);
+        $this->answer($order, $attempt, 'approved')->assertOk();
+        $order->refresh();
+
+        match ($how) {
+            'admin' => OrderResource::updateStatus($order, 'cancelled'),
+            'sync' => $this->artisan('foodics:sync-order-status')->assertSuccessful(),
+            'webhook' => $this->foodicsWebhook(['id' => 'fd-order-1', 'status' => 7]),
+            'voided' => $order->update(['status' => 'voided']),
+        };
+        $this->assertSame($status, $order->fresh()->status);
+        // Closed a second time: no second alert.
+        $order->fresh()->updateQuietly(['status' => 'received']);
+        $order->fresh()->update(['status' => $status]);
+
+        $this->assertCritical(self::NEEDS_REFUND, 1, 'paid_order_' . $status);
+        $this->answer($order, $attempt, 'approved')->assertOk()->assertJsonPath('data.state', 'cancelled')
+            ->assertJsonPath('data.attempt', ['attempt_id' => $attempt, 'status' => 'approved', 'needs_refund' => true]);
+        $this->assertCritical(self::NEEDS_REFUND);
+
+        // Nobody can now book that money as refunded, whatever the status says.
+        $admin = Admin::factory()->create();
+        $service = app(RefundService::class);
+        $this->assertRefused(fn () => $service->void($order->fresh(), $admin, 'x'), 'on the payment terminal');
+        foreach (['received', 'completed'] as $reopened) {
+            $order->fresh()->updateQuietly(['status' => $reopened]);
+            $this->assertRefused(fn () => $service->void($order->fresh(), $admin, 'x'), $reopened === 'received' ? 'on the payment terminal' : 'terminal');
+        }
+        $this->assertRefused(fn () => $service->refundFull($order->fresh(), $admin, 'x'), 'on the payment terminal');
+        $this->assertRefused(fn () => $service->refundPartial($order->fresh(), $admin, 100, 'x'), 'on the payment terminal');
+        $this->assertSame([0, ['capture']], [Refund::count(), PaymentTransaction::pluck('type')->all()]);
+    }
+
+    public static function closers(): array
+    {
+        return [
+            'admin status change' => ['admin', 'cancelled'],
+            'Foodics poll' => ['sync', 'cancelled'],
+            'Foodics webhook' => ['webhook', 'cancelled'],
+            'voided' => ['voided', 'voided'],
+        ];
+    }
+
+    #[DataProvider('closedStatuses')]
+    public function test_a_late_job_does_not_push_a_closed_terminal_order(string $status): void
+    {
+        $this->fakeFoodics(503);
+        $paid = $this->order();
+        $this->answer($paid, $this->attempt($paid), 'approved')->assertOk();
+        $cash = $this->order();
+        $this->pay($cash, 'pay-at-cashier')->assertOk();
+        $calls = Http::recorded()->count();
+        Queue::fake();
+
+        foreach ([$paid, $cash] as $order) {
+            $order->fresh()->update(['status' => $status]);
+            (new PushOrderToFoodics($order->id))->handle(app(FoodicsClient::class));
+        }
+        $this->assertCount($calls, Http::recorded());
+
+        // And the settle command leaves them alone: no job, no second alert.
+        Queue::fake();
+        $this->travel(5)->minutes();
+        $this->settle();
+        Queue::assertNothingPushed();
+        $this->assertSame([$status, $status], [$paid->fresh()->status, $cash->fresh()->status]);
+        $this->assertCritical(self::NEEDS_REFUND, 1, 'paid_order_' . $status);
+    }
+
+    public static function closedStatuses(): array
+    {
+        return ['cancelled' => ['cancelled'], 'voided' => ['voided']];
+    }
+
+    public function test_settle_leaves_an_order_foodics_took_without_an_id(): void
+    {
+        Http::fake(['*' => Http::response(['data' => ['check_number' => 4242]])]);
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'approved')->assertOk();
+        $this->assertNull($order->fresh()->foodics_order_id);
+        $this->assertNotNull($order->fresh()->foodics_pushed_at);
+        Queue::fake();
+
+        $this->travel(5)->minutes();
+        $this->settle();
+        Queue::assertNothingPushed();
+    }
+
+    public function test_an_order_with_attempts_cannot_be_deleted_for_good(): void
+    {
+        $this->actingAsOrderAdmin();
+        $kept = $this->order();
+        $this->attempt($kept);
+        $free = $this->order(); // no attempt: nothing to keep
+        $kept->delete();
+        $free->delete();
+        $page = fn () => Livewire::test(ListOrders::class)->filterTable('trashed', false);
+
+        $page()->callAction(TestAction::make('forceDelete')->table($kept))->assertNotified(__('system.terminal_order_kept'));
+        $this->assertNotNull(Order::withTrashed()->find($kept->id));
+
+        $page()->selectTableRecords([$kept->id, $free->id])->callAction(TestAction::make('forceDelete')->table()->bulk());
+        $shown = collect(session('filament.notifications'))->pluck('body')->implode(' ');
+        $this->assertStringContainsString(__('system.terminal_order_kept'), $shown);
+        $this->assertSame([$kept->id], Order::withTrashed()->pluck('id')->all());
+        $this->assertSame($kept->id, KioskTerminalPayment::sole()->order_id);
+    }
+
+    public function test_odd_receipt_details_never_cost_the_outcome(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'approved', [
+            'reference' => 987654, 'rrn' => 123456789012, 'auth_code' => ['a' => 1], 'card_brand' => null,
+            'card_last4' => '4111111111114242', 'terminal_id' => 7, 'message' => ['x'],
+        ])->assertOk()->assertJsonPath('data.state', 'paid');
+
+        $row = KioskTerminalPayment::sole();
+        $this->assertSame(
+            ['987654', '123456789012', null, null, null, '7', null],
+            [$row->reference, $row->rrn, $row->auth_code, $row->card_brand, $row->card_last4, $row->terminal_id, $row->message]
+        );
+        foreach (['424', 'abcd', ['4242'], 42] as $last4) {
+            $other = $this->order();
+            $this->answer($other, $this->attempt($other), 'declined', ['card_last4' => $last4])->assertOk();
+            $this->assertNull($other->terminalPayments()->sole()->card_last4);
+        }
+        $other = $this->order();
+        $this->answer($other, $this->attempt($other), 'declined', ['card_last4' => 4242])->assertOk();
+        $this->assertSame('4242', $other->terminalPayments()->sole()->card_last4);
+    }
+
+    public function test_an_old_key_replays_while_the_card_was_or_may_be_charged(): void
+    {
+        $this->fakeFoodics();
+        $keys = ['paid' => 'key-paid', 'unresolved' => 'key-unresolved', 'awaiting' => 'key-awaiting'];
+        $ids = [];
+        foreach ($keys as $state => $key) {
+            $order = Order::find($this->checkout([], $key)->assertCreated()->json('data.order_id'));
+            $ids[$state] = $order->id;
+            if ($state !== 'awaiting') {
+                $attempt = $this->attempt($order);
+                $state === 'paid' && $this->answer($order, $attempt, 'approved')->assertOk();
+            }
+        }
+
+        $this->travel(25)->hours();
+        foreach (['paid', 'unresolved'] as $state) {
+            $this->checkout([], $keys[$state])->assertCreated()->assertHeader('Idempotent-Replayed', 'true')
+                ->assertJsonPath('data.order_id', $ids[$state])->assertJsonPath('data.payment.state', $state);
+        }
+        $this->assertNotSame($ids['awaiting'], $this->checkout([], $keys['awaiting'])->assertCreated()->json('data.order_id'));
+    }
+
+    private function foodicsWebhook(array $order): void
+    {
+        config(['foodics.webhook_secret' => 'test-secret']);
+        $body = json_encode(['event' => 'order.updated', 'data' => $order]);
+        $this->call('POST', '/api/v1/webhooks/foodics/order-status', [], [], [], [
+            'CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json',
+            'HTTP_X_FOODICS_SIGNATURE' => hash_hmac('sha256', $body, 'test-secret'),
+        ], $body)->assertOk();
+    }
+
+    private function actingAsOrderAdmin(): void
+    {
+        $admin = Admin::factory()->create();
+        $admin->givePermissionTo(Permission::findOrCreate('manage_orders', 'admin'));
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+        $this->actingAs($admin, 'admin');
     }
 
     public function test_unpaid_terminal_orders_are_not_counted_as_sales(): void
