@@ -6,11 +6,14 @@ use App\Core\Models\Order;
 use App\Core\Repositories\LoyaltyWalletRepository;
 use App\Events\MonthlyDrawEntered;
 use App\Events\OrderStatusUpdated;
+use App\Jobs\RefundCancelledSquadOrder;
 use App\Services\AppOffer\AppOffer;
 use App\Services\Loyalty\OrderStreakService;
 use App\Services\Loyalty\PointsEarning;
 use App\Services\ReferralService;
 use App\Services\SpendRewardService;
+use App\Services\Squad\SquadPaymentRefunder;
+use App\Support\ClientPlatform;
 use Illuminate\Support\Facades\Log;
 
 class OrderObserver
@@ -31,6 +34,10 @@ class OrderObserver
         // Broadcast status change whenever status transitions
         if ($order->isDirty('status') && $oldStatus !== $order->status) {
             OrderStatusUpdated::dispatch($order, $oldStatus);
+        }
+
+        if ($order->status === 'cancelled' && $oldStatus !== 'cancelled') {
+            $this->refundSquadShares($order);
         }
 
         // Completed -> cancelled: a stamped order takes its cup card step back.
@@ -156,6 +163,26 @@ class OrderObserver
             }
         } catch (\Throwable $e) {
             Log::error('Failed to dispatch monthly draw entry', ['order_id' => $order->id, 'error' => $e->getMessage()]);
+        }
+    }
+
+    /**
+     * A squad order is paid by several cards, so nobody can refund it by
+     * hand from one payment: a cancelled one sends every share back.
+     */
+    private function refundSquadShares(Order $order): void
+    {
+        if ($order->platform !== ClientPlatform::SQUAD) {
+            return;
+        }
+
+        try {
+            $session = app(SquadPaymentRefunder::class)->markOrderCancelled($order);
+            if ($session) {
+                RefundCancelledSquadOrder::dispatch($session->id)->afterCommit();
+            }
+        } catch (\Throwable $e) {
+            Log::critical('SQUAD_REFUND_NOT_STARTED', ['order_id' => $order->id, 'error' => $e->getMessage()]);
         }
     }
 

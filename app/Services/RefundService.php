@@ -7,10 +7,12 @@ use App\Core\Models\Admin;
 use App\Core\Models\Order;
 use App\Core\Models\PaymentTransaction;
 use App\Core\Models\Refund;
+use App\Core\Models\SquadSession;
 use App\Core\Repositories\LoyaltyWalletRepository;
 use App\Core\Services\ActivityLogService;
 use App\Services\MastercardPaymentService;
 use App\Services\SpendRewardService;
+use App\Services\Squad\SquadPaymentRefunder;
 use App\Support\Money;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -22,6 +24,7 @@ class RefundService
         private readonly LoyaltyWalletRepository $loyaltyRepo,
         private readonly ActivityLogService $activityLog,
         private readonly SpendRewardService $spendRewardService,
+        private readonly SquadPaymentRefunder $squadRefunder,
     ) {}
 
     /**
@@ -43,7 +46,9 @@ class RefundService
         $status           = 'completed';
 
         // Attempt gateway void/refund if a payment was captured
-        if ($order->gateway_order_id && $order->payment_method !== 'cash') {
+        if ($squad = $this->squadFor($order)) {
+            [$status, $gatewayResponse] = $this->refundSquad($squad);
+        } elseif ($order->gateway_order_id && $order->payment_method !== 'cash') {
             $result = $this->mastercard->refund(
                 $order->gateway_order_id,
                 'VOID-' . Str::upper(Str::random(8)),
@@ -138,7 +143,12 @@ class RefundService
         $gatewayResponse  = null;
         $status           = 'completed';
 
-        if ($order->gateway_order_id && $order->payment_method !== 'cash') {
+        if ($squad = $this->squadFor($order)) {
+            if ($type === 'partial') {
+                throw new \DomainException('A squad order was paid by several cards, so it can only be refunded in full.');
+            }
+            [$status, $gatewayResponse] = $this->refundSquad($squad);
+        } elseif ($order->gateway_order_id && $order->payment_method !== 'cash') {
             $result = $this->mastercard->refund(
                 $order->gateway_order_id,
                 'REFUND-' . Str::upper(Str::random(8)),
@@ -220,6 +230,29 @@ class RefundService
         $this->activityLog->log(ActivityAction::UPDATE, $order, ['refund_status' => $order->getOriginal('refund_status')], ['refund_status' => $order->fresh()->refund_status, 'refund_id' => $refund->id], $admin->id);
 
         return $refund;
+    }
+
+    /** The squad behind an order, if it was a squad order. */
+    private function squadFor(Order $order): ?SquadSession
+    {
+        return SquadSession::where('order_id', $order->id)->first();
+    }
+
+    /**
+     * Refund each member's own payment. When one fails, the order is left
+     * as it is so the admin can repeat it: shares already back are skipped.
+     *
+     * @return array{0: string, 1: array} refund status and detail
+     */
+    private function refundSquad(SquadSession $squad): array
+    {
+        $result = $this->squadRefunder->refundOrder($squad);
+
+        return [$result['success'] ? 'completed' : 'failed', [
+            'squad_session_id'    => $squad->id,
+            'refunded_payment_ids' => $result['refunded'],
+            'failed_payment_ids'   => $result['failed'],
+        ]];
     }
 
     private function deductLoyaltyPoints(Order $order): void
