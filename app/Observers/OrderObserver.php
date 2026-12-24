@@ -31,13 +31,15 @@ class OrderObserver
     {
         $oldStatus = $order->getOriginal('status');
 
+        // Before the broadcast: a listener that throws must not cost the
+        // members of a cancelled squad order their refund.
+        if ($order->status === 'cancelled' && $oldStatus !== 'cancelled') {
+            $this->refundSquadShares($order);
+        }
+
         // Broadcast status change whenever status transitions
         if ($order->isDirty('status') && $oldStatus !== $order->status) {
             OrderStatusUpdated::dispatch($order, $oldStatus);
-        }
-
-        if ($order->status === 'cancelled' && $oldStatus !== 'cancelled') {
-            $this->refundSquadShares($order);
         }
 
         // Completed -> cancelled: a stamped order takes its cup card step back.

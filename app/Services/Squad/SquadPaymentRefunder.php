@@ -5,9 +5,12 @@ namespace App\Services\Squad;
 use App\Core\Models\Order;
 use App\Core\Models\PaymentTransaction;
 use App\Core\Models\SquadPayment;
+use App\Core\Models\SquadReplacedCharge;
 use App\Core\Models\SquadSession;
 use App\Services\MastercardPaymentService;
+use App\Support\ClientPlatform;
 use App\Support\Money;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -18,7 +21,7 @@ use Illuminate\Support\Facades\Log;
  */
 class SquadPaymentRefunder
 {
-    /** Refund asked for by an admin: only the admin retries it. */
+    /** Refund asked for by an admin: only the admin repeats it when it fails. */
     public const REASON_ADMIN = 'admin_refund';
 
     private const STALE_REFUND_SECONDS = 120;
@@ -64,13 +67,7 @@ class SquadPaymentRefunder
      */
     public function refund(SquadPayment $payment): bool
     {
-        $claimed = SquadPayment::whereKey($payment->id)
-            ->where('status', SquadPayment::STATUS_PAID)
-            ->where(fn ($q) => $q
-                ->whereIn('gateway_stage', [SquadPayment::STAGE_REFUND_DUE, SquadPayment::STAGE_REFUND_FAILED])
-                ->orWhere(fn ($stale) => $stale
-                    ->where('gateway_stage', SquadPayment::STAGE_REFUNDING)
-                    ->where('refund_started_at', '<', now()->subSeconds(self::STALE_REFUND_SECONDS))))
+        $claimed = $this->claimable(SquadPayment::whereKey($payment->id)->where('status', SquadPayment::STATUS_PAID))
             ->update(['gateway_stage' => SquadPayment::STAGE_REFUNDING, 'refund_started_at' => now()]);
 
         $payment->refresh();
@@ -82,36 +79,101 @@ class SquadPaymentRefunder
             return $this->markRefunded($payment, null);
         }
 
+        [$outcome, $detail] = $this->sendBack($payment);
+
+        return $outcome === 'refunded'
+            ? $this->markRefunded($payment, $detail)
+            : $this->markFailed($payment, $detail, $outcome === 'declined');
+    }
+
+    /**
+     * Refund a charge whose attempt was replaced by a later one. Same rules
+     * as refund(); always logged, because the member was charged twice.
+     */
+    public function refundReplaced(SquadReplacedCharge $charge): bool
+    {
+        $claimed = $this->claimable(SquadReplacedCharge::whereKey($charge->id))
+            ->update(['gateway_stage' => SquadPayment::STAGE_REFUNDING, 'refund_started_at' => now()]);
+
+        $charge->refresh();
+        if ($claimed === 0) {
+            return $charge->gateway_stage === SquadPayment::STAGE_REFUNDED;
+        }
+
+        [$outcome, $detail] = $this->sendBack($charge);
+        $refunded = $outcome === 'refunded';
+        $charge->update($refunded ? [
+            'gateway_stage'         => SquadPayment::STAGE_REFUNDED,
+            'refund_transaction_id' => $detail,
+            'refunded_at'           => now(),
+        ] : [
+            'gateway_stage'   => SquadPayment::STAGE_REFUND_FAILED,
+            'refund_attempts' => $charge->refund_attempts + ($outcome === 'declined' ? 1 : 0),
+        ]);
+
+        Log::critical('SQUAD_REPLACED_ATTEMPT_CHARGED', [
+            'squad_payment_id' => $charge->squad_payment_id,
+            'gateway_order_id' => $charge->gateway_order_id,
+            'share_piasters'   => $charge->share_piasters,
+            'refunded'         => $refunded,
+            'error'            => $refunded ? null : $detail,
+            'action_required'  => $refunded
+                ? 'Check in the gateway portal that this order was refunded.'
+                : 'The member was charged and has not been refunded yet. It is tried again automatically.',
+        ]);
+
+        return $refunded;
+    }
+
+    /** Rows whose refund nobody is working on: due, failed, or cut off. */
+    private function claimable(Builder $query): Builder
+    {
+        return $query->where(fn ($q) => $q
+            ->whereIn('gateway_stage', [SquadPayment::STAGE_REFUND_DUE, SquadPayment::STAGE_REFUND_FAILED])
+            ->orWhere(fn ($stale) => $stale
+                ->where('gateway_stage', SquadPayment::STAGE_REFUNDING)
+                ->where('refund_started_at', '<', now()->subSeconds(self::STALE_REFUND_SECONDS))));
+    }
+
+    /**
+     * Ask the gateway to refund the full amount of a claimed row.
+     *
+     * @return array{0: 'refunded'|'declined'|'unknown', 1: string} outcome, and the reference or error
+     */
+    private function sendBack(SquadPayment|SquadReplacedCharge $row): array
+    {
         // An earlier try may have gone through without us hearing back.
-        if ($payment->refund_transaction_id !== null) {
-            $known = $this->mastercard->retrieveOrder($payment->gateway_order_id);
+        if ($row->refund_transaction_id !== null) {
+            $known = $this->mastercard->retrieveOrder($row->gateway_order_id);
             if ($known['state'] === 'refunded') {
-                return $this->markRefunded($payment, $payment->refund_transaction_id);
+                return ['refunded', $row->refund_transaction_id];
             }
             if ($known['state'] === 'unknown') {
-                return $this->markFailed($payment, 'gateway_unreachable', false);
+                return ['unknown', 'gateway_unreachable'];
             }
         }
 
         // The id only changes after a clear refusal, so repeating a try with
         // an unknown result can never refund twice.
-        $transactionId = 'refund_' . ($payment->refund_attempts + 1);
-        $payment->update(['refund_transaction_id' => $transactionId]);
+        $transactionId = 'refund_' . ($row->refund_attempts + 1);
+        $row->update(['refund_transaction_id' => $transactionId]);
 
         try {
             $result = $this->mastercard->refund(
-                gatewayOrderId: $payment->gateway_order_id,
+                gatewayOrderId: $row->gateway_order_id,
                 transactionId:  $transactionId,
-                amount:         Money::piastersToDecimalString($payment->share_piasters),
+                amount:         Money::piastersToDecimalString($row->share_piasters),
                 currency:       config('mastercard.currency', 'EGP'),
             );
         } catch (\Throwable $e) {
-            return $this->markFailed($payment, $e->getMessage(), false);
+            return ['unknown', $e->getMessage()];
         }
 
-        return $result['success']
-            ? $this->markRefunded($payment, (string) ($result['gateway_reference'] ?? $transactionId))
-            : $this->markFailed($payment, (string) ($result['message'] ?? 'refund_failed'), ($result['outcome'] ?? 'unknown') === 'declined');
+        return match (true) {
+            (bool) $result['success']                       => ['refunded', (string) ($result['gateway_reference'] ?? $transactionId)],
+            ($result['outcome'] ?? 'unknown') === 'declined' => ['declined', (string) ($result['message'] ?? 'refund_failed')],
+            default                                         => ['unknown', (string) ($result['message'] ?? 'refund_failed')],
+        };
     }
 
     /** The branch or an admin cancelled the order: every member gets their money back. */
@@ -147,31 +209,110 @@ class SquadPaymentRefunder
         ];
     }
 
-    /** Sweep: finish refunds that failed or were cut off. */
-    public function retryPending(int $limit = 50): void
+    /**
+     * Sweep: finish refunds that failed, were cut off or never started.
+     * Handles at least one row of each kind, then stops when $timeLeft()
+     * says so; the rest is picked up by the next run.
+     */
+    public function retryPending(?callable $timeLeft = null, int $limit = 50): void
     {
+        $timeLeft ??= fn (): bool => true;
         $retryBefore = now()->subMinutes(self::RETRY_AFTER_MINUTES);
+        $this->markMissedCancellations($limit);
 
-        $rows = SquadPayment::with('session.order')
+        $rows = SquadPayment::with('session')
             ->where('status', SquadPayment::STATUS_PAID)
             ->where(fn ($q) => $q
-                // Just marked: give the request that marked it time to finish.
-                ->where(fn ($d) => $d->where('gateway_stage', SquadPayment::STAGE_REFUND_DUE)->where('updated_at', '<', now()->subMinute()))
-                ->orWhere(fn ($r) => $r->whereIn('gateway_stage', [SquadPayment::STAGE_REFUNDING, SquadPayment::STAGE_REFUND_FAILED])
-                    ->where('refund_started_at', '<', $retryBefore)))
-            // An admin refund that failed is the admin's to repeat: the
-            // order is still valid and may be being made.
-            ->where(fn ($q) => $q->whereNull('failed_reason')->orWhere('failed_reason', '!=', self::REASON_ADMIN))
+                ->where(fn ($system) => $system
+                    ->where(fn ($r) => $r->whereNull('failed_reason')->orWhere('failed_reason', '!=', self::REASON_ADMIN))
+                    ->where(fn ($r) => $r
+                        // Just marked: give the request that marked it time to finish.
+                        ->where(fn ($d) => $d->where('gateway_stage', SquadPayment::STAGE_REFUND_DUE)->where('updated_at', '<', now()->subMinute()))
+                        ->orWhere(fn ($d) => $d->whereIn('gateway_stage', [SquadPayment::STAGE_REFUNDING, SquadPayment::STAGE_REFUND_FAILED])
+                            ->where('refund_started_at', '<', $retryBefore))))
+                // An admin refund that was cut off is finished. One that got
+                // an answer and failed is the admin's to repeat: the order is
+                // still valid and may be being made.
+                ->orWhere(fn ($admin) => $admin
+                    ->where('failed_reason', self::REASON_ADMIN)
+                    ->whereIn('gateway_stage', [SquadPayment::STAGE_REFUND_DUE, SquadPayment::STAGE_REFUNDING])
+                    ->where('updated_at', '<', $retryBefore)))
             ->orderBy('refund_started_at')
             ->limit($limit)
             ->get();
 
+        $handled = collect();
         foreach ($rows as $payment) {
             $this->refund($payment);
+            $handled->push($payment);
+            if (! $timeLeft()) {
+                break;
+            }
         }
-        foreach ($rows->pluck('session')->unique('id') as $session) {
+        foreach ($handled->groupBy('squad_session_id') as $payments) {
+            $session = $payments->first()->session;
             $this->syncCancelledOrder($session);
+            if ($payments->contains('failed_reason', self::REASON_ADMIN)) {
+                $this->logFinishedAdminRefund($session);
+            }
         }
+
+        $replaced = SquadReplacedCharge::query()
+            ->where(fn ($q) => $q
+                ->where(fn ($d) => $d->where('gateway_stage', SquadPayment::STAGE_REFUND_DUE)->where('updated_at', '<', now()->subMinute()))
+                ->orWhere(fn ($r) => $r->whereIn('gateway_stage', [SquadPayment::STAGE_REFUNDING, SquadPayment::STAGE_REFUND_FAILED])
+                    ->where('refund_started_at', '<', $retryBefore)))
+            ->orderBy('refund_started_at')
+            ->limit($limit)
+            ->get();
+        foreach ($replaced as $charge) {
+            $this->refundReplaced($charge);
+            if (! $timeLeft()) {
+                break;
+            }
+        }
+    }
+
+    /**
+     * Cancelled orders whose shares were never marked as due (the observer
+     * failed or was skipped). Only shares settled by the KIP-42 code: older
+     * ones may have been refunded by hand already.
+     */
+    private function markMissedCancellations(int $limit): void
+    {
+        SquadSession::query()
+            ->whereHas('order', fn ($q) => $q
+                ->where('platform', ClientPlatform::SQUAD)
+                ->where('status', 'cancelled')
+                ->where('refund_status', 'none'))
+            ->whereHas('payments', fn ($q) => $q
+                ->where('status', SquadPayment::STATUS_PAID)
+                ->where('gateway_stage', SquadPayment::STAGE_SETTLED)
+                ->where('share_piasters', '>', 0))
+            ->limit($limit)
+            ->get()
+            ->each(function (SquadSession $session) {
+                Log::warning('SQUAD_CANCELLED_ORDER_NOT_REFUNDED', ['squad_session_id' => $session->id, 'order_id' => $session->order_id]);
+                $this->markDue($session, 'order_cancelled');
+            });
+    }
+
+    /**
+     * The admin's request died, so the order does not show its void or
+     * refund yet, and we cannot know which of the two it was.
+     */
+    private function logFinishedAdminRefund(SquadSession $session): void
+    {
+        if ($session->payments()->where('status', SquadPayment::STATUS_PAID)->exists()
+            || $session->order?->refund_status !== 'none') {
+            return;
+        }
+
+        Log::critical('SQUAD_ADMIN_REFUND_FINISHED', [
+            'squad_session_id' => $session->id,
+            'order_id'         => $session->order_id,
+            'action_required'  => 'All members are refunded after an interrupted void or refund. Repeat it in the admin panel to record it on the order; no money moves again.',
+        ]);
     }
 
     /** Show the refund on the order once every share of a cancelled order is back. */

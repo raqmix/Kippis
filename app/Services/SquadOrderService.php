@@ -9,6 +9,7 @@ use App\Core\Models\Product;
 use App\Core\Models\SquadCartItem;
 use App\Core\Models\SquadMember;
 use App\Core\Models\SquadPayment;
+use App\Core\Models\SquadReplacedCharge;
 use App\Core\Models\SquadSession;
 use App\Core\Models\Store;
 use App\Core\Repositories\OrderRepository;
@@ -55,6 +56,12 @@ class SquadOrderService
     private const LOOKUP_TRUST_SECONDS = 60;
     /** After the deadline, how long an unknown charge can hold up the others. */
     private const UNKNOWN_GRACE_MINUTES = 10;
+    /**
+     * How long after the payment deadline a squad may still become an order.
+     * Covers the grace above plus a worker or scheduler outage of 20 minutes;
+     * later than that nobody is waiting for the food.
+     */
+    private const ORDER_WINDOW_MINUTES = 30;
     /** An authentication still "running" after this long lost its request. */
     private const STALE_AUTHENTICATION_SECONDS = 150;
 
@@ -657,7 +664,21 @@ class SquadOrderService
         [$changed, $late] = $this->locked($payment->session, function (SquadSession $session) use ($payment, $state, $reason) {
             $row = SquadPayment::whereKey($payment->id)->lockForUpdate()->firstOrFail();
             if ($row->gateway_order_id !== $payment->gateway_order_id) {
-                return [false, $state === 'paid' ? 'replaced' : false];
+                if ($state !== 'paid') {
+                    return [false, false];
+                }
+                // The row now belongs to a later attempt. Keep this money in
+                // its own row until it is refunded.
+                $replaced = SquadReplacedCharge::firstOrCreate(
+                    ['gateway_order_id' => $payment->gateway_order_id],
+                    [
+                        'squad_payment_id' => $payment->id,
+                        'share_piasters'   => $payment->share_piasters,
+                        'gateway_stage'    => SquadPayment::STAGE_REFUND_DUE,
+                    ]
+                );
+
+                return [false, $replaced];
             }
             if (! $row->isInFlight() && ! ($state === 'paid' && $row->gateway_stage === SquadPayment::STAGE_DECLINED)) {
                 return [false, false];
@@ -696,8 +717,8 @@ class SquadOrderService
             return [true, false];
         });
 
-        if ($late === 'replaced') {
-            $this->refundReplacedAttempt($payment);
+        if ($late instanceof SquadReplacedCharge) {
+            $this->quietly(fn () => $this->refunder->refundReplaced($late), 'refund_replaced_attempt');
         }
         $payment->refresh();
         if ($late === true) {
@@ -715,32 +736,6 @@ class SquadOrderService
         }
 
         return $payment;
-    }
-
-    /**
-     * A charge went through after the member already started another
-     * attempt. The row now belongs to that attempt, so this money goes
-     * back directly and is always logged for a person to check.
-     */
-    private function refundReplacedAttempt(SquadPayment $attempt): void
-    {
-        $result = ['success' => false];
-        $this->quietly(function () use ($attempt, &$result) {
-            $result = $this->mastercard->refund(
-                $attempt->gateway_order_id,
-                'refund_1',
-                Money::piastersToDecimalString($attempt->share_piasters),
-                $this->currency()
-            );
-        }, 'refund_replaced_attempt');
-
-        Log::critical('SQUAD_REPLACED_ATTEMPT_CHARGED', [
-            'squad_payment_id' => $attempt->id,
-            'gateway_order_id' => $attempt->gateway_order_id,
-            'share_piasters'   => $attempt->share_piasters,
-            'refunded'         => $result['success'],
-            'action_required'  => 'Check in the gateway portal that this order was refunded.',
-        ]);
     }
 
     /** Ask the gateway what became of a PAY whose answer was lost. */
@@ -784,11 +779,15 @@ class SquadOrderService
         string $reason,
         array $stages = [SquadPayment::STAGE_AUTHENTICATING, SquadPayment::STAGE_CHALLENGE],
     ): SquadPayment {
-        $failed = $this->attemptQuery($payment, $stages)->update([
-            'status'        => SquadPayment::STATUS_FAILED,
-            'gateway_stage' => SquadPayment::STAGE_DECLINED,
-            'failed_reason' => $reason,
-        ]) === 1;
+        $failed = $this->locked($payment->session, function () use ($payment, $reason, $stages) {
+            $row = $this->attemptQuery($payment, $stages)->lockForUpdate()->first();
+
+            return $row !== null && $row->update([
+                'status'        => SquadPayment::STATUS_FAILED,
+                'gateway_stage' => SquadPayment::STAGE_DECLINED,
+                'failed_reason' => $reason,
+            ]);
+        });
 
         $payment->refresh();
         if ($failed) {
@@ -924,6 +923,17 @@ class SquadOrderService
                 throw new \DomainException('Session is not in a finalizable state.');
             }
 
+            // Too late for an order. With money in it, a person decides;
+            // without, it is closed below like any other unpaid squad.
+            if ($session->paymentEndedMoreThan(self::ORDER_WINDOW_MINUTES) && $session->mayHoldMoney()) {
+                $firstTime = $session->payment_review_at === null;
+                if ($firstTime) {
+                    $session->update(['payment_review_at' => now()]);
+                }
+
+                return [null, $firstTime ? 'too_old_new' : 'too_old'];
+            }
+
             // Never close past a running charge. At the deadline, a charge
             // whose result stays unknown stops holding up the others after a
             // while; if it turns out paid, settle() refunds it.
@@ -1003,6 +1013,16 @@ class SquadOrderService
             return $order;
         }
 
+        if ($outcome === 'too_old' || $outcome === 'too_old_new') {
+            if ($outcome === 'too_old_new') {
+                $this->logTooOld($session);
+            }
+            throw new SquadException(
+                'SQUAD_TOO_OLD',
+                'It is too late to order for this squad. Cancel it to refund everyone who paid.'
+            );
+        }
+
         if ($order === null) {
             $this->refunder->refundDue($session);
             $this->notify($session->id, 'SquadCancelled', ['cancelled_by' => 'system', 'reason' => $outcome]);
@@ -1026,12 +1046,36 @@ class SquadOrderService
         return $order;
     }
 
+    /** Once per squad (payment_review_at): nothing was ordered or refunded. */
+    private function logTooOld(SquadSession $session): void
+    {
+        $shares = $session->payments()->where('share_piasters', '>', 0)->get();
+        $paid   = $shares->where('status', SquadPayment::STATUS_PAID);
+
+        Log::critical('SQUAD_TOO_OLD_TO_ORDER', [
+            'squad_session_id'    => $session->id,
+            'payment_deadline_at' => $session->payment_deadline_at?->toIso8601String(),
+            'paid_payment_ids'    => $paid->pluck('id')->all(),
+            'paid_piasters'       => $paid->sum('share_piasters'),
+            'unclear_payment_ids' => $shares->where('status', '!=', SquadPayment::STATUS_PAID)->whereNotNull('gateway_order_id')->pluck('id')->values()->all(),
+            'action_required'     => 'Members may have been charged and got no order. Check the payments in the gateway portal and refund them. Nothing is ordered or refunded automatically.',
+        ]);
+    }
+
     /**
      * Sweep, every minute: finish what a lost request, worker or delayed
      * job left behind. Every step is safe to repeat.
+     *
+     * Every step handles at least one row per run and then stops when its
+     * share of $budgetSeconds is used, so a slow gateway cannot starve the
+     * later steps. One gateway call can still run past the budget.
      */
-    public function settleOpenPayments(): void
+    public function settleOpenPayments(float $budgetSeconds = 45): void
     {
+        $started = hrtime(true);
+        // For ->each(): false (stop) once this part of the budget is used.
+        $timeLeft = fn (float $share): bool => (hrtime(true) - $started) / 1e9 < $budgetSeconds * $share;
+
         // Charges whose request died: the result is unknown now.
         SquadPayment::where('gateway_stage', SquadPayment::STAGE_CHARGING)
             ->where('charge_started_at', '<', now()->subSeconds(self::STALE_CHARGE_SECONDS))
@@ -1046,16 +1090,20 @@ class SquadOrderService
             ->orderBy('gateway_checked_at')
             ->limit(50)
             ->get()
-            ->each(fn (SquadPayment $payment) => $this->quietly(function () use ($payment) {
-                $payment = $this->checkUnknown($payment);
-                if ($payment->isInFlight() && $payment->charge_started_at?->lt(now()->subHour())) {
-                    Log::critical('SQUAD_PAYMENT_STILL_UNKNOWN', [
-                        'squad_payment_id' => $payment->id,
-                        'gateway_order_id' => $payment->gateway_order_id,
-                        'action_required'  => 'Check this order in the gateway portal.',
-                    ]);
-                }
-            }, 'sweep_lookup'));
+            ->each(function (SquadPayment $payment) use ($timeLeft) {
+                $this->quietly(function () use ($payment) {
+                    $payment = $this->checkUnknown($payment);
+                    if ($payment->isInFlight() && $payment->charge_started_at?->lt(now()->subHour())) {
+                        Log::critical('SQUAD_PAYMENT_STILL_UNKNOWN', [
+                            'squad_payment_id' => $payment->id,
+                            'gateway_order_id' => $payment->gateway_order_id,
+                            'action_required'  => 'Check this order in the gateway portal.',
+                        ]);
+                    }
+                }, 'sweep_lookup');
+
+                return $timeLeft(0.5);
+            });
 
         // Authentications whose request died: nothing was charged, let the member retry.
         SquadPayment::where('status', SquadPayment::STATUS_PAYING)
@@ -1063,18 +1111,28 @@ class SquadOrderService
             ->where('updated_at', '<', now()->subSeconds(self::STALE_AUTHENTICATION_SECONDS))
             ->limit(50)
             ->get()
-            ->each(fn (SquadPayment $payment) => $this->quietly(
-                fn () => $this->failAttempt($payment, 'payment_gateway_error', [SquadPayment::STAGE_AUTHENTICATING]),
-                'sweep_authentication'
-            ));
+            ->each(function (SquadPayment $payment) use ($timeLeft) {
+                $this->quietly(
+                    fn () => $this->failAttempt($payment, 'payment_gateway_error', [SquadPayment::STAGE_AUTHENTICATING]),
+                    'sweep_authentication'
+                );
 
-        $this->quietly(fn () => $this->refunder->retryPending(), 'sweep_refunds');
+                return $timeLeft(0.6);
+            });
 
+        // Squads waiting for a person are left alone.
         SquadSession::whereIn('status', self::COLLECTING)
+            ->whereNull('payment_review_at')
             ->orderBy('payment_deadline_at')
             ->limit(200)
             ->get()
-            ->each(fn (SquadSession $session) => $this->quietly(fn () => $this->evaluateFinalize($session), 'sweep_finalize'));
+            ->each(function (SquadSession $session) use ($timeLeft) {
+                $this->quietly(fn () => $this->evaluateFinalize($session), 'sweep_finalize');
+
+                return $timeLeft(0.8);
+            });
+
+        $this->quietly(fn () => $this->refunder->retryPending(fn () => $timeLeft(1.0)), 'sweep_refunds');
     }
 
     // -----------------------------------------------------------------------
@@ -1090,7 +1148,8 @@ class SquadOrderService
 
         $reason = match (true) {
             $session->allPaymentsResolved()    => 'auto',
-            $session->isPastPaymentDeadline()  => 'deadline_elapsed',
+            $session->isPastPaymentDeadline(),
+            $session->paymentEndedMoreThan(self::ORDER_WINDOW_MINUTES) => 'deadline_elapsed',
             default                            => null,
         };
 
@@ -1218,6 +1277,7 @@ class SquadOrderService
             'share_piasters' => $payment->share_piasters,
             'paid_at'        => optional($payment->paid_at)->toIso8601String(),
             'failed_reason'  => $payment->failed_reason,
+            'refund_failed'  => $payment->refundFailed(),
             'session_status' => SquadSession::whereKey($payment->squad_session_id)->value('status'),
         ]);
     }
@@ -1313,6 +1373,7 @@ class SquadOrderService
                 'id'          => $i->id,
                 'product_id'  => $i->product_id,
                 'name_en'     => $i->product?->getName('en') ?? '',
+                'name_ar'     => $i->product?->getName('ar') ?? '',
                 'quantity'    => $i->quantity,
                 'unit_price'  => $i->unit_price,
                 'line_total'  => $i->lineTotal(),
