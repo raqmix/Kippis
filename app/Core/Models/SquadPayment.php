@@ -16,6 +16,38 @@ class SquadPayment extends Model
     public const STATUS_TIMED_OUT = 'timed_out';
     public const STATUS_REFUNDED = 'refunded';
 
+    /*
+     * gateway_stage: where the money is. A null stage (rows from before
+     * KIP-42) reads as "ready".
+     *
+     * ready -> authenticating -> [challenge ->] charging -> settled
+     *                                             |  \-> declined
+     *                                             \-> unknown (looked up later)
+     * paid rows that must go back: refund_due -> refunding -> refunded
+     *                                               \-> refund_failed (retried)
+     */
+    public const STAGE_READY = 'ready';
+    public const STAGE_AUTHENTICATING = 'authenticating';
+    public const STAGE_CHALLENGE = 'challenge';
+    public const STAGE_CHARGING = 'charging';
+    public const STAGE_UNKNOWN = 'unknown';
+    public const STAGE_DECLINED = 'declined';
+    public const STAGE_SETTLED = 'settled';
+    public const STAGE_REFUND_DUE = 'refund_due';
+    public const STAGE_REFUNDING = 'refunding';
+    public const STAGE_REFUND_FAILED = 'refund_failed';
+    public const STAGE_REFUNDED = 'refunded';
+
+    /** A PAY was sent and its result is not known yet: money may be moving. */
+    public const IN_FLIGHT_STAGES = [self::STAGE_CHARGING, self::STAGE_UNKNOWN];
+
+    /** The money was taken but does not belong to an order. */
+    public const REFUND_STAGES = [self::STAGE_REFUND_DUE, self::STAGE_REFUNDING, self::STAGE_REFUND_FAILED];
+
+    /** One authentication and one charge per gateway order; a retry gets a new order id. */
+    public const AUTH_TRANSACTION = 'auth_1';
+    public const PAY_TRANSACTION = 'pay_1';
+
     /** Statuses that block a fresh attempt for the same member. */
     public const ACTIVE_STATUSES = [
         self::STATUS_PENDING,
@@ -42,6 +74,12 @@ class SquadPayment extends Model
         'idempotency_key',
         'paid_at',
         'failed_reason',
+        'gateway_stage',
+        'auth_transaction_id',
+        'charge_started_at',
+        'gateway_checked_at',
+        'refund_started_at',
+        'refund_attempts',
     ];
 
     protected function casts(): array
@@ -50,6 +88,10 @@ class SquadPayment extends Model
             'share_piasters' => 'integer',
             'paid_at'        => 'datetime',
             'refunded_at'    => 'datetime',
+            'charge_started_at'  => 'datetime',
+            'gateway_checked_at' => 'datetime',
+            'refund_started_at'  => 'datetime',
+            'refund_attempts'    => 'integer',
         ];
     }
 
@@ -80,5 +122,17 @@ class SquadPayment extends Model
     public function isResolved(): bool
     {
         return ! in_array($this->status, [self::STATUS_PENDING, self::STATUS_PAYING], true);
+    }
+
+    /** A PAY was sent and we do not know the result yet. */
+    public function isInFlight(): bool
+    {
+        return in_array($this->gateway_stage, self::IN_FLIGHT_STAGES, true);
+    }
+
+    /** The money was taken and is on its way back (or must be sent back). */
+    public function awaitsRefund(): bool
+    {
+        return $this->isPaid() && in_array($this->gateway_stage, self::REFUND_STAGES, true);
     }
 }

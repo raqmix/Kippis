@@ -66,8 +66,7 @@ class SquadSession extends Model
 
     /**
      * The active payment row for a member (pending/paying/paid), if any.
-     * Inactive rows (failed/skipped/timed_out/refunded) are history — a
-     * retry creates a brand-new active row.
+     * A failed row is reused by the next attempt with a new gateway order.
      */
     public function activePaymentForMember(int $memberId): ?SquadPayment
     {
@@ -80,20 +79,41 @@ class SquadSession extends Model
     /** Members whose share is paid and should be included in the finalized order. */
     public function paidMemberIds(): array
     {
+        return $this->payableShares()->pluck('squad_member_id')->all();
+    }
+
+    /** Paid shares that belong on the order (money due back is left out). */
+    public function payableShares(): HasMany
+    {
         return $this->payments()
             ->where('status', SquadPayment::STATUS_PAID)
-            ->pluck('squad_member_id')
-            ->all();
+            ->where(fn ($q) => $q->whereNull('gateway_stage')
+                ->orWhereNotIn('gateway_stage', SquadPayment::REFUND_STAGES));
     }
 
     /**
-     * True when every payment row has resolved (paid / failed / skipped /
-     * timed_out / refunded). Triggers the auto-finalize path.
+     * True when nobody is left to wait for: every member paid or was
+     * skipped. A failed share does not count, that member can retry until
+     * the deadline, a skip or a push-now.
      */
     public function allPaymentsResolved(): bool
     {
         return ! $this->payments()
-            ->whereIn('status', [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING])
+            ->whereNotIn('status', [SquadPayment::STATUS_PAID, SquadPayment::STATUS_SKIPPED])
             ->exists();
+    }
+
+    /** A card charge for this squad is running or has an unknown result. */
+    public function hasChargeInFlight(): bool
+    {
+        return $this->payments()
+            ->whereIn('status', [SquadPayment::STATUS_PENDING, SquadPayment::STATUS_PAYING])
+            ->whereIn('gateway_stage', SquadPayment::IN_FLIGHT_STAGES)
+            ->exists();
+    }
+
+    public function isPastPaymentDeadline(): bool
+    {
+        return $this->payment_deadline_at !== null && $this->payment_deadline_at->isPast();
     }
 }
