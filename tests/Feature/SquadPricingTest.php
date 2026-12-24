@@ -117,6 +117,23 @@ class SquadPricingTest extends SquadTestCase
         $this->assertSame('319.85', (string) $this->onlyOrder()->total); // 80.50 + 192.10 + 47.25
     }
 
+    /** Same rule as the normal cart: only a branch that switched the mix off refuses it. */
+    public function test_s9_mix_availability_matches_the_normal_cart(): void
+    {
+        $bym = $this->product(150.00);
+        config(['mix.foodics_product_id' => $bym->id]);
+        $this->api($this->host, 'POST', '/items', [
+            'product_id' => $bym->id, 'item_type' => 'mix', 'name' => 'My mix',
+            'configuration' => ['foodics_option_ids' => [$this->mango->id]],
+        ])->assertOk();
+
+        $bym->stores()->updateExistingPivot($this->store->id, ['is_available' => false]);
+        $this->checkout()->assertStatus(422)->assertSee('My mix');
+
+        $bym->stores()->detach($this->store->id); // the branch has no row for it
+        $this->checkout()->assertOk();
+    }
+
     public function test_s8_snapshot_and_order_match_a_normal_order(): void
     {
         // The same drink through the normal cart.
