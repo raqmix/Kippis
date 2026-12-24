@@ -213,13 +213,16 @@ class OrderResource extends Resource
                     ->action(fn (Order $record, array $data) => self::updateStatus($record, $data['status'])),
                 Actions\DeleteAction::make(),
                 Actions\RestoreAction::make(),
-                Actions\ForceDeleteAction::make(),
+                // Order refuses this itself when it has card terminal attempts.
+                Actions\ForceDeleteAction::make()
+                    ->failureNotificationTitle(__('system.terminal_order_kept')),
             ])
             ->bulkActions([
                 Actions\BulkActionGroup::make([
                     Actions\DeleteBulkAction::make(),
                     Actions\RestoreBulkAction::make(),
-                    Actions\ForceDeleteBulkAction::make(),
+                    Actions\ForceDeleteBulkAction::make()
+                        ->missingBulkProcessingFailureNotificationMessage(__('system.terminal_order_kept')),
                 ]),
             ])
             ->defaultSort('created_at', 'desc');
@@ -233,9 +236,10 @@ class OrderResource extends Resource
         if ($order->isTerminalOrder()) {
             $order->refresh();
             if ($order->payment_method !== 'cash' && ! $order->isPaidOnTerminal()) {
+                $message = $order->hasTerminalCardMoney() ? 'terminal_order_refund' : 'terminal_order_unpaid';
                 \Filament\Notifications\Notification::make()
-                    ->title(__('system.terminal_order_unpaid'))
-                    ->body(__('system.terminal_order_unpaid_body'))
+                    ->title(__("system.{$message}"))
+                    ->body(__("system.{$message}_body"))
                     ->danger()
                     ->send();
 

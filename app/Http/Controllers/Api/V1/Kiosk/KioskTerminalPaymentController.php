@@ -102,7 +102,7 @@ class KioskTerminalPaymentController extends Controller
      * @bodyParam rrn string Retrieval reference number.
      * @bodyParam auth_code string Authorisation code.
      * @bodyParam card_brand string Card brand. Example: Visa
-     * @bodyParam card_last4 string Exactly the last 4 digits. Example: 4242
+     * @bodyParam card_last4 string Exactly the last 4 digits; anything else is ignored. Example: 4242
      * @bodyParam terminal_id string Terminal id.
      * @bodyParam message string Text shown by the terminal.
      */
@@ -111,19 +111,11 @@ class KioskTerminalPaymentController extends Controller
         $needsAmount = $request->input('outcome') === KioskTerminalPayment::APPROVED
             && $request->input('source') === 'terminal';
 
-        // Long texts are cut later, not refused: the outcome matters more.
         $data = $request->validate([
             'outcome' => ['required', 'string', Rule::in(KioskTerminalPayment::OUTCOMES)],
             'source' => 'required|string|in:terminal,staff',
             'amount' => [$needsAmount ? 'required' : 'nullable', 'integer', 'min:0', 'max:4294967295'],
-            'reference' => 'nullable|string',
-            'rrn' => 'nullable|string',
-            'auth_code' => 'nullable|string',
-            'card_brand' => 'nullable|string',
-            'card_last4' => ['nullable', 'string', 'regex:/^[0-9]{4}$/D'],
-            'terminal_id' => 'nullable|string',
-            'message' => 'nullable|string',
-        ]);
+        ]) + $this->receiptDetails($request);
 
         // Also for a deleted order: the money may have moved.
         return $this->reply($request, $id, function (Order $order) use ($attemptId, $data) {
@@ -167,6 +159,24 @@ class KioskTerminalPaymentController extends Controller
 
             return 200;
         });
+    }
+
+    /**
+     * Receipt details are nice to have. A terminal that sends them in an odd
+     * form must not cost us the outcome, so they are cleaned, never refused.
+     */
+    private function receiptDetails(Request $request): array
+    {
+        $details = [];
+        foreach (['reference', 'rrn', 'auth_code', 'card_brand', 'card_last4', 'terminal_id', 'message'] as $field) {
+            $value = $request->input($field);
+            $details[$field] = is_scalar($value) ? (string) $value : null;
+        }
+        if (! preg_match('/^[0-9]{4}$/D', (string) $details['card_last4'])) {
+            $details['card_last4'] = null;
+        }
+
+        return $details;
     }
 
     /** Find the order, run the action (it returns the status code), answer with the state. */

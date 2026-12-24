@@ -264,6 +264,12 @@ class KioskOrderController extends Controller
         }
 
         if ($order->created_at && $order->created_at->lt(now()->subHours(self::IDEMPOTENCY_TTL_HOURS))) {
+            // The card was, or may have been, charged for this cart: a new
+            // order would charge it again (KIP-43).
+            if ($order->isPaidOnTerminal() || $order->hasUnresolvedTerminalPayment()) {
+                return $order;
+            }
+
             Order::whereKey($order->id)
                 ->where('idempotency_key', $key)
                 ->update(['idempotency_key' => null]);

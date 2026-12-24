@@ -277,10 +277,13 @@ Route::middleware('api.locale')->group(function () {
         Route::get('/terminal', [\App\Http\Controllers\Api\V1\Kiosk\KioskTerminalPaymentController::class, 'config']);
         Route::prefix('/orders/{id}')->whereNumber('id')->controller(\App\Http\Controllers\Api\V1\Kiosk\KioskTerminalPaymentController::class)->group(function () {
             Route::post('/terminal-attempts', 'start');
-            Route::post('/terminal-attempts/{attemptId}/result', 'result');
-            Route::get('/payment', 'show');
-            Route::post('/payment/pay-at-cashier', 'payAtCashier');
-            Route::post('/payment/cancel', 'cancel');
+            // KioskAuth lets these through for a store that was switched off.
+            Route::name('kiosk.open-payment.')->group(function () {
+                Route::post('/terminal-attempts/{attemptId}/result', 'result')->name('result');
+                Route::get('/payment', 'show')->name('show');
+                Route::post('/payment/pay-at-cashier', 'payAtCashier')->name('pay-at-cashier');
+                Route::post('/payment/cancel', 'cancel')->name('cancel');
+            });
         });
 
         // Payment Methods

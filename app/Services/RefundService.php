@@ -62,7 +62,7 @@ class RefundService
         if ($order->hasUnresolvedTerminalPayment()) {
             throw new \DomainException('A card payment on the kiosk terminal has no clear answer yet. Check the terminal and close it on the kiosk first.');
         }
-        if ($order->isPaidOnTerminal()) {
+        if ($order->isPaidOnTerminal() || $order->hasTerminalCardMoney()) {
             throw new \DomainException('This order was paid on the kiosk card terminal. Refund the card on the payment terminal; it cannot be done from here.');
         }
     }

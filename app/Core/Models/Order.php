@@ -141,6 +141,12 @@ class Order extends Model
         return $this->hasMany(Refund::class);
     }
 
+    /** The payment record needs its order: such an order can only be soft-deleted. */
+    protected static function booted(): void
+    {
+        static::forceDeleting(fn (Order $order) => $order->terminalPayments()->exists() ? false : null);
+    }
+
     /** Every attempt to take this order's money on the kiosk's card terminal. */
     public function terminalPayments(): HasMany
     {
@@ -159,6 +165,19 @@ class Order extends Model
             ->where('status', KioskTerminalPayment::APPROVED)
             ->where('needs_refund', false)
             ->exists();
+    }
+
+    /**
+     * The customer's card was charged on the terminal, even if that money is
+     * marked to go back. An unpaid order (wrong amount approved) and one moved
+     * to cash are not: there the order itself has no card money.
+     */
+    public function hasTerminalCardMoney(): bool
+    {
+        return $this->isTerminalOrder()
+            && $this->payment_method !== 'cash'
+            && $this->status !== 'pending_payment'
+            && $this->terminalPayments()->where('status', KioskTerminalPayment::APPROVED)->exists();
     }
 
     /** An attempt is running or ended without a clear answer: the money may have moved. */

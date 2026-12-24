@@ -265,6 +265,23 @@ class TerminalPaymentService
         }
     }
 
+    /** A paid order was cancelled or voided (admin, Foodics): its money must go back. */
+    public function flagMoneyOfClosedOrder(Order $order): void
+    {
+        $paid = $order->terminalPayments()
+            ->where('status', Attempt::APPROVED)
+            ->where('needs_refund', false)
+            ->get();
+
+        foreach ($paid as $attempt) {
+            // Only the request that sets the flag logs it.
+            $claimed = Attempt::whereKey($attempt->id)->where('needs_refund', false)->update(['needs_refund' => true]);
+            if ($claimed) {
+                Log::critical('KIOSK_TERMINAL_PAYMENT_NEEDS_REFUND', $this->alertContext($attempt, 'paid_order_' . $order->status));
+            }
+        }
+    }
+
     /** Call once, in the transaction that ends an unpaid order. */
     public function givePromoUseBack(Order $order): void
     {
@@ -287,6 +304,7 @@ class TerminalPaymentService
         $ids = Order::where('payment_channel', Order::CHANNEL_TERMINAL)
             ->whereIn('status', ['received', 'mixing', 'ready', 'completed'])
             ->whereNull('foodics_order_id')
+            ->whereNull('foodics_pushed_at') // Foodics took it but sent no id
             ->where('updated_at', '<=', now()->subMinutes(self::REPUSH_AFTER_MINUTES))
             ->where('created_at', '>', now()->subDay())
             ->pluck('id');
@@ -431,6 +449,6 @@ class TerminalPaymentService
             mb_substr($text, 0, 1000)
         );
 
-        return mb_substr((string) $clean, 0, $max);
+        return $clean === null ? null : mb_substr($clean, 0, $max);
     }
 }

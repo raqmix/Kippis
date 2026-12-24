@@ -93,10 +93,10 @@ class PushOrderToFoodics implements ShouldQueue
         }
 
         // Kiosk card terminal (KIP-43): the branch must not make a drink
-        // nobody paid for, whoever dispatched this job.
-        if ($order->isTerminalOrder() && ($order->status === 'pending_payment'
+        // nobody paid for, or one cancelled before a late job got here.
+        if ($order->isTerminalOrder() && (in_array($order->status, ['pending_payment', 'cancelled', 'voided'], true)
             || ($order->payment_method !== 'cash' && ! $order->isPaidOnTerminal()))) {
-            Log::warning('FOODICS_PUSH_SKIPPED_TERMINAL_UNPAID', ['order_id' => $order->id]);
+            Log::warning('FOODICS_PUSH_SKIPPED_TERMINAL_NOT_PAYABLE', ['order_id' => $order->id, 'status' => $order->status]);
             return;
         }
 
