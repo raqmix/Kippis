@@ -523,7 +523,7 @@ class OrderRepository
      *
      * @return string
      */
-    private function generatePickupCode(): string
+    public function generatePickupCode(): string
     {
         do {
             $code = str_pad((string) random_int(0, 9999), 4, '0', STR_PAD_LEFT);
