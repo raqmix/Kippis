@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Core\Enums\OrderStatus;
 use App\Core\Models\FoodicsModifierOption;
+use App\Core\Models\Order;
 use App\Core\Models\PaymentMethod;
 use App\Core\Models\Store;
 use App\Core\Repositories\CartRepository;
@@ -13,16 +14,14 @@ use App\Http\Resources\Api\V1\OrderResource;
 use App\Http\Resources\Api\V1\Support\FoodicsOptionList;
 use App\Services\CartService;
 use App\Services\MastercardPaymentService;
-use Barryvdh\DomPDF\Facade\Pdf;
+use App\Services\Orders\OrderReceiptPdf;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
-use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -960,29 +959,22 @@ class OrderController extends Controller
             return apiError('ORDER_NOT_FOUND', 'order_not_found', 404);
         }
 
-        $order->load(['store', 'customer', 'promoCode', 'paymentMethod']);
-
-        $pdf = Pdf::loadView('orders.receipt', [
-            'order' => $order,
-            'store' => $order->store,
-            'customer' => $order->customer,
-            'htmlDir' => app()->getLocale() === 'ar' ? 'rtl' : 'ltr',
-        ]);
-
-        $pdf->setPaper('a4', 'portrait');
-
-        $filename = 'receipts/order-' . $order->id . '-' . Str::random(8) . '.pdf';
-
-        Storage::disk('public')->put($filename, $pdf->output());
-
+        // The link builds the PDF when it is opened, so no receipt is stored.
         $url = URL::temporarySignedRoute(
             'download.receipt',
-            now()->addMinutes(2),
-            ['file' => $filename]
+            now()->addMinutes(10),
+            ['order' => $order->id]
         );
+
         return apiSuccess([
             'download_url' => $url
         ], 'pdf_generated');
+    }
+
+    /** The PDF behind downloadPdf()'s link; the signature is the permission. */
+    public function receipt(Order $order, OrderReceiptPdf $receipt): \Illuminate\Http\Response
+    {
+        return $receipt->make($order)->download('Kippis-receipt-' . $order->id . '.pdf');
     }
 
     /**
