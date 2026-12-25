@@ -253,7 +253,7 @@ class KioskTerminalPaymentTest extends TestCase
         $this->assertEquals([
             'order_id' => $order->id, 'pickup_code' => $order->pickup_code, 'total' => 40.0,
             'foodics_reference' => null, 'foodics_order_id' => null, 'amount' => 4000,
-            'currency' => 'EGP', 'state' => 'awaiting', 'attempt' => null,
+            'currency' => 'EGP', 'state' => 'awaiting', 'attempt' => null, 'card_blocked' => false,
         ], $payment);
         $this->assertSame(['pending_payment', 'terminal', 'card'], [$order->status, $order->payment_channel, $order->payment_method]);
         $this->kiosk('GET', "/orders/{$order->id}/payment")->assertOk()->assertExactJson(['success' => true, 'data' => $payment]);
