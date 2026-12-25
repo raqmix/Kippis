@@ -88,6 +88,11 @@ final class PaymentAlerts
             'Enter the order in Foodics by hand.',
             'FOODICS_PUSH_FAILED',
         ],
+        'KIOSK_TERMINAL_PAID_ORDER_NOT_IN_FOODICS' => [
+            'Paid kiosk order did not reach Foodics',
+            'Enter the order in Foodics by hand.',
+            'FOODICS_PUSH_FAILED',
+        ],
         'FOODICS_PUSH_SKIPPED_NO_BRANCH' => [
             'Order was not sent to Foodics: the store has no Foodics branch',
             'Enter the order in Foodics by hand and link the store to its branch.',

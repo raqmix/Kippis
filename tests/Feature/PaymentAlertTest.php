@@ -9,6 +9,7 @@ use App\Services\Alerts\PaymentAlerts;
 use App\Services\CartPaymentClaim;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -171,6 +172,33 @@ class PaymentAlertTest extends TestCase
 
         Queue::assertPushed(SendPaymentAlertMail::class, 1);
         Mail::assertNothingOutgoing();
+    }
+
+    public static function transactionEnds(): array
+    {
+        return ['commit' => [false], 'rollback' => [true]];
+    }
+
+    /** A real queue table: a row written inside the transaction would go with it. */
+    #[DataProvider('transactionEnds')]
+    public function test_a_code_logged_in_a_transaction_is_queued_once_when_it_ends(bool $fails): void
+    {
+        config(['queue.default' => 'database']);
+        $this->recipients();
+
+        try {
+            DB::transaction(function () use ($fails) {
+                // Committed savepoint inside a transaction that may still fail.
+                DB::transaction(fn () => Log::critical('SQUAD_TOTAL_MISMATCH', ['squad_session_id' => 1]));
+                $this->assertDatabaseCount('jobs', 0);
+                if ($fails) {
+                    throw new \RuntimeException('rolled back');
+                }
+            });
+        } catch (\RuntimeException) {
+        }
+
+        $this->assertDatabaseCount('jobs', 1);
     }
 
     public function test_the_claim_says_whether_the_charge_went_through(): void

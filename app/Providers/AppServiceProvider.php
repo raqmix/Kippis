@@ -2,7 +2,10 @@
 
 namespace App\Providers;
 
+use App\Listeners\SendPaymentAlert;
 use App\Support\Heartbeat;
+use Illuminate\Database\Events\TransactionCommitted;
+use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Queue\Events\Looping;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\ServiceProvider;
@@ -14,7 +17,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->singleton(SendPaymentAlert::class);
     }
 
     /**
@@ -36,6 +39,12 @@ class AppServiceProvider extends ServiceProvider
         // so the system-health widget can tell a running-but-empty worker from
         // a dead one.
         Event::listen(Looping::class, fn () => Heartbeat::mark('queue'));
+
+        // Payment alerts logged inside a transaction go out when it ends.
+        Event::listen(
+            [TransactionCommitted::class, TransactionRolledBack::class],
+            [SendPaymentAlert::class, 'release']
+        );
 
         // Share HTML direction for RTL support
         view()->composer('*', function ($view) {
