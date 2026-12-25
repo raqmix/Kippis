@@ -550,6 +550,66 @@ class KioskTerminalPaymentTest extends TestCase
         $this->assertNeverReachedBranch();
     }
 
+    // ----- "not paid" from staff alone ------------------------------------
+
+    public function test_after_a_staff_only_not_paid_the_card_is_not_offered_again(): void
+    {
+        $order = $this->order();
+        $attempt = $this->attempt($order);
+        $this->answer($order, $attempt, 'unknown')->assertOk()->assertJsonPath('data.card_blocked', false);
+
+        $this->answer($order, $attempt, 'declined', ['source' => 'staff'])->assertOk()
+            ->assertJsonPath('data.state', 'awaiting')->assertJsonPath('data.card_blocked', true);
+
+        $this->assertError($this->start($order), 409, 'CARD_CHECK_AT_CASHIER');
+        $this->start($order, $attempt)->assertOk()->assertJsonPath('data.card_blocked', true); // a repeat is not a new attempt
+        // The terminal's own "no" afterwards changes nothing: the attempt is closed.
+        $this->answer($order, $attempt, 'declined')->assertOk()->assertJsonPath('data.card_blocked', true);
+        $this->assertSame(1, KioskTerminalPayment::count());
+        $this->assertNeverReachedBranch();
+    }
+
+    public function test_a_no_from_the_terminal_leaves_the_card_open(): void
+    {
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'declined')->assertOk()->assertJsonPath('data.card_blocked', false);
+
+        $this->start($order)->assertCreated();
+    }
+
+    public function test_a_late_approval_wins_over_the_staff_answer(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $attempt = $this->attempt($order);
+        $this->answer($order, $attempt, 'declined', ['source' => 'staff'])->assertOk();
+
+        $this->answer($order, $attempt, 'approved')->assertOk()
+            ->assertJsonPath('data.state', 'paid')->assertJsonPath('data.card_blocked', false);
+        $this->assertReachedBranchOnce();
+        $this->assertStringContainsString('PAID AT KIOSK - Card', Http::recorded()[0][0]['customer_notes']);
+    }
+
+    public function test_the_cashier_is_told_to_check_the_terminal_after_a_staff_only_not_paid(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'declined', ['source' => 'staff'])->assertOk();
+
+        $this->pay($order, 'pay-at-cashier')->assertOk()->assertJsonPath('data.state', 'cashier');
+
+        $this->assertReachedBranchOnce();
+        $this->assertStringContainsString('CHECK THE CARD TERMINAL', Http::recorded()[0][0]['customer_notes']);
+    }
+
+    public function test_a_staff_only_not_paid_order_can_be_cancelled(): void
+    {
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'declined', ['source' => 'staff'])->assertOk();
+
+        $this->pay($order, 'cancel')->assertOk()->assertJsonPath('data.state', 'cancelled');
+    }
+
     // ----- pay at the cashier and cancel ----------------------------------
 
     public function test_pay_at_cashier_makes_a_normal_cash_order(): void

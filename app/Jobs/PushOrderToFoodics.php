@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Core\Models\Customer;
 use App\Core\Models\FoodicsModifierOption;
+use App\Core\Models\KioskTerminalPayment;
 use App\Core\Models\Order;
 use App\Core\Models\Product;
 use App\Integrations\Foodics\Exceptions\FoodicsException;
@@ -345,6 +346,14 @@ class PushOrderToFoodics implements ShouldQueue
         // Only paid terminal orders get here; one moved to the counter is 'cash'.
         if ($code === 'card' && $order->isTerminalOrder()) {
             return 'PAID AT KIOSK - Card';
+        }
+
+        // Card money may have moved although this order is now to be paid in
+        // cash: only staff said it had not, or an approval arrived after all.
+        if ($code === 'cash' && $order->isTerminalOrder()
+            && ($order->hasStaffOnlyNoPayment()
+                || $order->terminalPayments()->where('status', KioskTerminalPayment::APPROVED)->exists())) {
+            return 'CASH - card payment unclear, CHECK THE CARD TERMINAL before taking money';
         }
 
         return match ($code) {

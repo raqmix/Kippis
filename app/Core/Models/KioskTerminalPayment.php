@@ -18,6 +18,9 @@ class KioskTerminalPayment extends Model
     /** We do not know whether the customer's money moved. */
     public const UNRESOLVED = [self::STARTED, self::UNKNOWN];
 
+    /** A definite "no money was taken". */
+    public const NOT_PAID = [self::DECLINED, self::CANCELLED, self::TIMED_OUT];
+
     /** What the kiosk may report. */
     public const OUTCOMES = [self::APPROVED, self::DECLINED, self::CANCELLED, self::TIMED_OUT, self::UNKNOWN];
 

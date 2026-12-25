@@ -84,6 +84,8 @@ class TerminalPaymentService
                 (bool) $attempt?->isUnresolved() => 'unresolved',
                 default => 'awaiting',
             },
+            // Staff said "not paid": no new attempt, cashier or cancel only.
+            'card_blocked' => $order->hasStaffOnlyNoPayment(),
             'attempt' => $attempt ? [
                 'attempt_id' => $attempt->attempt_id,
                 'status' => $attempt->status,
@@ -113,6 +115,9 @@ class TerminalPaymentService
                 }
                 $this->requireNoPayment($order);
                 $this->requirePending($order);
+                if ($order->hasStaffOnlyNoPayment()) {
+                    throw new ApiException('CARD_CHECK_AT_CASHIER', 'card_check_at_cashier', 409);
+                }
 
                 Attempt::create([
                     'order_id' => $order->id,

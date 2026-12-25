@@ -96,6 +96,7 @@ return [
     'order_already_paid' => 'This order is already paid.',
     'payment_unresolved' => 'A card payment for this order has no clear answer yet. Check the terminal first.',
     'order_not_payable' => 'This order can no longer be paid here.',
+    'card_check_at_cashier' => 'The card payment for this order was unclear. Please pay at the cashier.',
     'attempt_not_found' => 'Payment attempt not found.',
     'attempt_id_in_use' => 'This attempt id belongs to another order.',
 ];
