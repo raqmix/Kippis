@@ -115,7 +115,7 @@ class ProductResource extends JsonResource
                 'maximum_options' => $modifier->pivot->maximum_options ?? 1,
                 'free_options'    => $modifier->pivot->free_options ?? 0,
                 'sort_order'      => $modifier->pivot->sort_order ?? 0,
-                'options'         => $modifier->activeOptions->map(function ($option) {
+                'options'         => $modifier->sellableOptions()->map(function ($option) {
                     return [
                         'id'       => $option->id,
                         'name'     => $option->getName(app()->getLocale()),

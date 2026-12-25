@@ -775,7 +775,7 @@ class FoodicsSyncService
                         $modifier->wasRecentlyCreated ? $synced++ : $updated++;
 
                         foreach ($modifierItem['options'] ?? [] as $optionItem) {
-                            $this->upsertModifierOption($modifier->id, $optionItem);
+                            $this->upsertModifierOption($modifier->id, $optionItem, ! empty($modifierItem['deleted_at']));
                         }
                     } catch (\Exception $e) {
                         $errors[] = "Error syncing modifier {$modifierItem['id']}: " . $e->getMessage();
@@ -833,7 +833,7 @@ class FoodicsSyncService
                 );
 
                 foreach ($modifierItem['options'] ?? [] as $optionItem) {
-                    $this->upsertModifierOption($modifier->id, $optionItem);
+                    $this->upsertModifierOption($modifier->id, $optionItem, ! empty($modifierItem['deleted_at']));
                 }
 
                 // Foodics returns pivot fields directly on the modifier item
@@ -882,7 +882,7 @@ class FoodicsSyncService
      * Upsert a single Foodics modifier option.
      * Stores name, price, sku, calories, sort_order and is_active.
      */
-    private function upsertModifierOption(int $modifierId, array $optionItem): void
+    private function upsertModifierOption(int $modifierId, array $optionItem, bool $groupDeleted = false): void
     {
         FoodicsModifierOption::updateOrCreate(
             ['foodics_id' => (string) $optionItem['id']],
@@ -896,7 +896,11 @@ class FoodicsSyncService
                 'sku'            => $optionItem['sku'] ?? null,
                 'calories'       => $optionItem['calories'] ?? null,
                 'sort_order'     => $optionItem['index'] ?? null,
-                'is_active'      => $optionItem['is_active'] ?? true,
+                // Foodics keeps returning deleted options with is_active still
+                // true, but refuses any order that contains one.
+                'is_active'      => ! $groupDeleted
+                    && empty($optionItem['deleted_at'])
+                    && ($optionItem['is_active'] ?? true),
                 'last_synced_at' => now(),
             ]
         );

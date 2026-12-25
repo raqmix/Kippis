@@ -571,7 +571,8 @@ class PushOrderToFoodics implements ShouldQueue
                 $min = (int) ($group->pivot->minimum_options ?? 0);
                 if ($min <= 0) continue;
 
-                $groupOptionIds = $group->activeOptions->pluck('id')->all();
+                $sellable = $group->sellableOptions();
+                $groupOptionIds = $sellable->pluck('id')->all();
                 $alreadyInGroup = array_intersect(
                     array_merge($alreadySelected, $defaults),
                     $groupOptionIds,
@@ -587,7 +588,7 @@ class PushOrderToFoodics implements ShouldQueue
                     $pivotDefaults = json_decode($pivotDefaults, true) ?? [];
                 }
                 if (is_array($pivotDefaults) && ! empty($pivotDefaults)) {
-                    $kippisIdsForDefaults = $group->activeOptions
+                    $kippisIdsForDefaults = $sellable
                         ->whereIn('foodics_id', $pivotDefaults)
                         ->pluck('id')
                         ->all();
@@ -601,7 +602,7 @@ class PushOrderToFoodics implements ShouldQueue
 
                 // 2) Fallback: first active options in sort order.
                 if ($added < $needed) {
-                    foreach ($group->activeOptions as $opt) {
+                    foreach ($sellable as $opt) {
                         if (in_array($opt->id, $defaults, true) || in_array($opt->id, $alreadySelected, true)) continue;
                         $defaults[] = (int) $opt->id;
                         $added++;
