@@ -98,6 +98,10 @@ return [
     'no_refunds' => 'لا توجد عمليات استرداد لهذا الطلب.',
     
     'ticket_information' => 'معلومات التذكرة',
+    'payment_alerts' => 'تنبيهات الدفع',
+    'alert_emails' => 'إيميلات التنبيه',
+    'alert_emails_help' => 'افصل بينها بفاصلة. يصلها تنبيه عند تعليق دفعة أو عدم وصول طلب إلى Foodics. اتركها فارغة لإيقاف التنبيهات.',
+    'alert_emails_invalid' => 'عنوان بريد غير صحيح: :email',
     'contact_information' => 'معلومات الاتصال',
     'contact_information_description' => 'أدخل تفاصيل الاتصال لمنشئ التذكرة',
     'ticket_details' => 'تفاصيل التذكرة',

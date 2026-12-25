@@ -24,6 +24,8 @@ final class CartPaymentClaim
 
     private ?string $chargingAs = null;
 
+    private bool $charged = false;
+
     private function __construct(private Lock $lock, private int $cartId)
     {
     }
@@ -50,6 +52,13 @@ final class CartPaymentClaim
     public function chargeStarted(string $gatewayOrderId): void
     {
         $this->chargingAs = $gatewayOrderId;
+        $this->charged = false;
+    }
+
+    /** The gateway said yes. Only changes what close() reports. */
+    public function charged(): void
+    {
+        $this->charged = true;
     }
 
     /** No money moved, or the order for it exists. */
@@ -67,7 +76,7 @@ final class CartPaymentClaim
             return;
         }
 
-        Log::critical('CART_PAYMENT_UNRESOLVED', [
+        Log::critical($this->charged ? 'ORDER_FAILED_AFTER_CHARGE' : 'CART_PAYMENT_UNRESOLVED', [
             'cart_id'          => $this->cartId,
             'gateway_order_id' => $this->chargingAs,
             'action_required'  => 'Check this order at MPGS: if it was captured, refund it or create the order. The customer cannot pay for this cart again for ' . (self::SECONDS / 60) . ' minutes.',

@@ -4,6 +4,7 @@ namespace App\Filament\Resources\SettingResource\Pages;
 
 use App\Core\Models\Setting;
 use App\Filament\Resources\SettingResource;
+use App\Services\Alerts\PaymentAlerts;
 use Filament\Actions;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\Page;
@@ -36,6 +37,7 @@ class ManageSettings extends Page implements HasForms
             'instagram' => Setting::get('instagram', ''),
             'linkedin' => Setting::get('linkedin', ''),
             'youtube' => Setting::get('youtube', ''),
+            'alert_emails' => Setting::get(PaymentAlerts::RECIPIENTS_SETTING, ''),
         ]);
     }
 
@@ -64,6 +66,22 @@ class ManageSettings extends Page implements HasForms
                         ->label(__('system.whatsapp'))
                         ->tel()
                         ->maxLength(255),
+                ]),
+
+            Components\Section::make(__('system.payment_alerts'))
+                ->icon('heroicon-o-bell-alert')
+                ->schema([
+                    Forms\Components\TextInput::make(PaymentAlerts::RECIPIENTS_SETTING)
+                        ->label(__('system.alert_emails'))
+                        ->helperText(__('system.alert_emails_help'))
+                        ->maxLength(1000)
+                        ->rule(fn () => function (string $attribute, $value, \Closure $fail) {
+                            foreach (array_filter(array_map('trim', explode(',', (string) $value))) as $email) {
+                                if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                                    $fail(__('system.alert_emails_invalid', ['email' => $email]));
+                                }
+                            }
+                        }),
                 ]),
 
             Components\Section::make(__('system.application_settings'))
@@ -142,6 +160,9 @@ class ManageSettings extends Page implements HasForms
         }
         if (in_array($key, ['facebook', 'twitter', 'instagram', 'linkedin', 'youtube'])) {
             return 'social';
+        }
+        if ($key === PaymentAlerts::RECIPIENTS_SETTING) {
+            return 'alerts';
         }
         return 'general';
     }

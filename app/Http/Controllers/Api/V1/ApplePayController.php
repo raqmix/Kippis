@@ -221,6 +221,8 @@ class ApplePayController extends Controller
             return apiError('PAYMENT_UNCONFIRMED', 'payment_unconfirmed', 502);
         }
 
+        $claim->charged();
+
         $order = $this->orderRepository->createFromCart(
             $cart,
             $paymentMethod->id,
