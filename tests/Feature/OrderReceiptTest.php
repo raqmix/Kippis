@@ -86,6 +86,7 @@ class OrderReceiptTest extends TestCase
 
         $response = $this->get($url)->assertOk()->assertHeader('content-type', 'application/pdf');
         $this->assertStringStartsWith('%PDF', $response->getContent());
+        $this->assertLessThan(150_000, strlen($response->getContent()), 'whole fonts are embedded');
         $this->assertSame([], Storage::disk('public')->allFiles());
     }
 

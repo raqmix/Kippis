@@ -18,7 +18,10 @@ class OrderReceiptPdf
 {
     public function make(Order $order): PdfDocument
     {
-        return Pdf::loadView('orders.receipt', $this->data($order))->setPaper('a5', 'portrait');
+        return Pdf::loadView('orders.receipt', $this->data($order))
+            ->setPaper('a5', 'portrait')
+            // Embed only the letters used, not whole fonts (about 0.9 MB).
+            ->setOption('isFontSubsettingEnabled', true);
     }
 
     /** @return array<string, mixed> */
