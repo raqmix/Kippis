@@ -70,6 +70,32 @@ class KioskCheckoutTest extends TestCase
         $this->assertEquals(50.00, (float) $order->items_snapshot[0]['price']);
     }
 
+    public function test_the_chosen_method_reaches_foodics_as_unpaid(): void
+    {
+        config(['foodics.send_payments' => true]);
+        $this->paymentMethods();
+        PaymentMethod::where('code', 'card')->first()->update(['configuration' => ['foodics_payment_method_id' => 'pm-card']]);
+        $store = $this->kioskStore();
+        $product = Product::factory()->create(['foodics_id' => 'fd-1', 'base_price' => 50.00, 'is_active' => true]);
+
+        $labels = ['cash' => 'CASH - collect at counter', 'card' => 'CARD (Visa/Mastercard) - collect at counter'];
+        foreach ($labels as $method => $label) {
+            $id = $this->withHeaders($this->headers($store))->postJson('/api/v1/kiosk/orders/checkout', [
+                'payment_method' => $method,
+                'items' => [['product_id' => $product->id, 'item_type' => 'product', 'name' => 'Latte', 'quantity' => 1]],
+            ])->assertStatus(201)->json('data.order_id');
+
+            $order = Order::findOrFail($id);
+            $map = new \ReflectionMethod(\App\Jobs\PushOrderToFoodics::class, 'mapToFoodicsPayload');
+            $payload = $map->invoke(new \App\Jobs\PushOrderToFoodics($id), $order, 'branch-1');
+
+            $this->assertSame($method, $order->payment_method);
+            $this->assertStringContainsString("Payment: {$label}", $payload['customer_notes']);
+            $this->assertStringNotContainsString('PAID', $payload['customer_notes']);
+            $this->assertEmpty($payload['payments'] ?? []);
+        }
+    }
+
     public function test_checkout_respects_quantity_in_recomputed_subtotal(): void
     {
         $this->paymentMethods();

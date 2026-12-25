@@ -26,6 +26,26 @@ class FoodicsPaymentMethodTest extends TestCase
         $this->assertSame('PAID ONLINE - Apple Pay', PushOrderToFoodics::paymentLabel($this->order('apple_pay')));
     }
 
+    public function test_kiosk_card_is_collected_at_the_counter_and_never_sent_as_paid(): void
+    {
+        config(['foodics.send_payments' => true]);
+        $card = $this->order('card', 25, ['foodics_payment_method_id' => 'pm-card']);
+        $card->platform = 'kiosk';
+        $this->assertSame('CARD (Visa/Mastercard) - collect at counter', PushOrderToFoodics::paymentLabel($card));
+        $this->assertSame([], PushOrderToFoodics::foodicsPayments($card));
+
+        $cash = $this->order('cash');
+        $cash->platform = 'kiosk';
+        $this->assertSame('CASH - collect at counter', PushOrderToFoodics::paymentLabel($cash));
+
+        foreach (['mobile', 'web', 'squad', 'unknown', null] as $platform) {
+            $paid = $this->order('card', 25, ['foodics_payment_method_id' => 'pm-card']);
+            $paid->platform = $platform;
+            $this->assertSame('PAID ONLINE - Card (Visa/Mastercard)', PushOrderToFoodics::paymentLabel($paid));
+            $this->assertCount(1, PushOrderToFoodics::foodicsPayments($paid));
+        }
+    }
+
     public function test_no_payments_sent_while_flag_off(): void
     {
         config(['foodics.send_payments' => false]);
