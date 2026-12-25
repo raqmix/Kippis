@@ -180,6 +180,19 @@ class Order extends Model
             && $this->terminalPayments()->where('status', KioskTerminalPayment::APPROVED)->exists();
     }
 
+    /**
+     * Staff, not the terminal, said that no money was taken. That can be wrong,
+     * so the order is not offered to the card again. A late "approved" replaces
+     * the answer and ends this.
+     */
+    public function hasStaffOnlyNoPayment(): bool
+    {
+        return $this->isTerminalOrder() && $this->terminalPayments()
+            ->where('source', 'staff')
+            ->whereIn('status', KioskTerminalPayment::NOT_PAID)
+            ->exists();
+    }
+
     /** An attempt is running or ended without a clear answer: the money may have moved. */
     public function hasUnresolvedTerminalPayment(): bool
     {

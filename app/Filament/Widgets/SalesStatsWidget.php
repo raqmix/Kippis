@@ -54,7 +54,7 @@ class SalesStatsWidget extends BaseWidget
                 ->descriptionIcon($growth >= 0 ? 'heroicon-m-arrow-trending-up' : 'heroicon-m-arrow-trending-down')
                 ->color($growth >= 0 ? 'success' : 'danger')
                 ->icon('heroicon-o-chart-bar'),
-            Stat::make(__('system.total_orders'), Order::count())
+            Stat::make(__('system.total_orders'), Order::query()->tap(Order::withoutUnpaidTerminal(...))->count())
                 ->description(__('system.all_time_orders'))
                 ->descriptionIcon('heroicon-m-shopping-bag')
                 ->color('info')

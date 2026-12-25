@@ -71,6 +71,7 @@ class KioskTerminalPaymentController extends Controller
      * @bodyParam attempt_id string required UUID made by the kiosk for this attempt. Example: 3f0c7a52-8a43-4f0e-9a51-2d4c1f6b9e10
      * @bodyParam driver string required The kiosk's terminal driver. Example: pretend
      *
+     * @response 409 {"success": false, "error": {"code": "CARD_CHECK_AT_CASHIER", "message": "The card payment for this order was unclear. Please pay at the cashier."}}
      * @response 409 {"success": false, "error": {"code": "PAYMENT_UNRESOLVED", "message": "A card payment for this order has no clear answer yet. Check the terminal first."}}
      * @response 422 {"success": false, "error": {"code": "TERMINAL_DISABLED", "message": "Card payment on the terminal is not available here."}}
      */
@@ -96,7 +97,7 @@ class KioskTerminalPaymentController extends Controller
      * @urlParam id integer required The order. Example: 123
      * @urlParam attemptId string required The attempt. Example: 3f0c7a52-8a43-4f0e-9a51-2d4c1f6b9e10
      * @bodyParam outcome string required `approved`, `declined`, `cancelled`, `timed_out` or `unknown`. Example: approved
-     * @bodyParam source string required `terminal`, or `staff` when a person read it. Example: terminal
+     * @bodyParam source string required `terminal`, or `staff` when a person read it. A not-paid answer from staff blocks further card attempts (`card_blocked`). Example: terminal
      * @bodyParam amount integer Piasters. Required for `approved` from the terminal. Example: 7550
      * @bodyParam reference string Terminal reference.
      * @bodyParam rrn string Retrieval reference number.

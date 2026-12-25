@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Widgets\SalesStatsWidget;
 use App\Core\Models\Admin;
 use App\Core\Models\KioskTerminalPayment;
 use App\Core\Models\Order;
@@ -252,7 +253,7 @@ class KioskTerminalPaymentTest extends TestCase
         $this->assertEquals([
             'order_id' => $order->id, 'pickup_code' => $order->pickup_code, 'total' => 40.0,
             'foodics_reference' => null, 'foodics_order_id' => null, 'amount' => 4000,
-            'currency' => 'EGP', 'state' => 'awaiting', 'attempt' => null,
+            'currency' => 'EGP', 'state' => 'awaiting', 'attempt' => null, 'card_blocked' => false,
         ], $payment);
         $this->assertSame(['pending_payment', 'terminal', 'card'], [$order->status, $order->payment_channel, $order->payment_method]);
         $this->kiosk('GET', "/orders/{$order->id}/payment")->assertOk()->assertExactJson(['success' => true, 'data' => $payment]);
@@ -548,6 +549,109 @@ class KioskTerminalPaymentTest extends TestCase
         $this->assertSame(400, KioskTerminalPayment::sole()->amount_reported);
         $this->assertSame('pending_payment', $order->fresh()->status);
         $this->assertNeverReachedBranch();
+    }
+
+    // ----- "not paid" from staff alone ------------------------------------
+
+    public function test_after_a_staff_only_not_paid_the_card_is_not_offered_again(): void
+    {
+        $order = $this->order();
+        $attempt = $this->attempt($order);
+        $this->answer($order, $attempt, 'unknown')->assertOk()->assertJsonPath('data.card_blocked', false);
+
+        $this->answer($order, $attempt, 'declined', ['source' => 'staff'])->assertOk()
+            ->assertJsonPath('data.state', 'awaiting')->assertJsonPath('data.card_blocked', true);
+
+        $this->assertError($this->start($order), 409, 'CARD_CHECK_AT_CASHIER');
+        $this->start($order, $attempt)->assertOk()->assertJsonPath('data.card_blocked', true); // a repeat is not a new attempt
+        // The terminal's own "no" afterwards changes nothing: the attempt is closed.
+        $this->answer($order, $attempt, 'declined')->assertOk()->assertJsonPath('data.card_blocked', true);
+        $this->assertSame(1, KioskTerminalPayment::count());
+        $this->assertNeverReachedBranch();
+    }
+
+    public function test_a_no_from_the_terminal_leaves_the_card_open(): void
+    {
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'declined')->assertOk()->assertJsonPath('data.card_blocked', false);
+
+        $this->start($order)->assertCreated();
+    }
+
+    public function test_a_late_approval_wins_over_the_staff_answer(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $attempt = $this->attempt($order);
+        $this->answer($order, $attempt, 'declined', ['source' => 'staff'])->assertOk();
+
+        $this->answer($order, $attempt, 'approved')->assertOk()
+            ->assertJsonPath('data.state', 'paid')->assertJsonPath('data.card_blocked', false);
+        $this->assertReachedBranchOnce();
+        $this->assertStringContainsString('PAID AT KIOSK - Card', Http::recorded()[0][0]['customer_notes']);
+    }
+
+    public function test_the_cashier_is_told_to_check_the_terminal_after_a_staff_only_not_paid(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'declined', ['source' => 'staff'])->assertOk();
+
+        $this->pay($order, 'pay-at-cashier')->assertOk()->assertJsonPath('data.state', 'cashier');
+
+        $this->assertReachedBranchOnce();
+        $this->assertStringContainsString('CHECK THE CARD TERMINAL', Http::recorded()[0][0]['customer_notes']);
+    }
+
+    public function test_a_staff_only_not_paid_order_can_be_cancelled(): void
+    {
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'declined', ['source' => 'staff'])->assertOk();
+
+        $this->pay($order, 'cancel')->assertOk()->assertJsonPath('data.state', 'cancelled');
+    }
+
+    // ----- settle job and figures -----------------------------------------
+
+    public function test_a_paid_order_is_pushed_again_twice_at_most(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'approved')->assertOk();
+        // As if Foodics took it and the answer was lost.
+        $order->fresh()->forceFill(['foodics_order_id' => null, 'foodics_pushed_at' => null])->saveQuietly();
+        Queue::fake();
+
+        foreach (range(1, 6) as $_) {
+            $this->travel(31)->minutes();
+            Cache::flush();
+            $this->settle();
+        }
+
+        Queue::assertPushed(PushOrderToFoodics::class, 2);
+        $this->assertCritical('KIOSK_TERMINAL_PAID_ORDER_NOT_IN_FOODICS', 1);
+    }
+
+    public function test_a_deleted_unpaid_order_gives_the_promo_use_back_once(): void
+    {
+        $promo = $this->promo();
+        $order = $this->order(['promo_code' => 'KIOSK10']);
+        $promo->increment('used_count'); // another customer
+        $order->delete();
+
+        $this->settle();
+        $this->settle();
+
+        $this->assertSame(1, $promo->fresh()->used_count);
+        $this->assertNeverReachedBranch();
+    }
+
+    public function test_the_total_orders_figure_leaves_unpaid_card_orders_out(): void
+    {
+        $this->order();
+        $method = new \ReflectionMethod(SalesStatsWidget::class, 'getStats');
+
+        $this->assertSame(0, $method->invoke(new SalesStatsWidget())[2]->getValue());
     }
 
     // ----- pay at the cashier and cancel ----------------------------------

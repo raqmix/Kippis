@@ -17,6 +17,8 @@ return new class extends Migration
         Schema::table('orders', function (Blueprint $table) {
             $table->string('payment_channel', 20)->nullable()->after('payment_method_id');
             $table->index(['payment_channel', 'status'], 'orders_payment_channel_status_index');
+            // Times the settle job sent a paid order to Foodics again.
+            $table->unsignedTinyInteger('foodics_repushes')->default(0);
         });
 
         Schema::create('kiosk_terminal_payments', function (Blueprint $table) {
@@ -53,7 +55,7 @@ return new class extends Migration
 
         Schema::table('orders', function (Blueprint $table) {
             $table->dropIndex('orders_payment_channel_status_index');
-            $table->dropColumn('payment_channel');
+            $table->dropColumn(['payment_channel', 'foodics_repushes']);
         });
     }
 };
