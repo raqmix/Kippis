@@ -328,11 +328,17 @@ class PushOrderToFoodics implements ShouldQueue
 
     /**
      * How the customer paid, as staff should read it on the POS receipt.
-     * Cash orders are not paid yet — the counter collects on pickup.
+     * Cash orders are not paid yet — the counter collects on pickup. Neither
+     * are kiosk orders: there "card" is what the customer will pay with at the
+     * cashier, so it must never read as paid.
      */
     public static function paymentLabel(Order $order): string
     {
         $code = (string) ($order->paymentMethod?->code ?? $order->payment_method ?? '');
+
+        if ($code !== '' && $code !== 'cash' && self::paidAtCounter($order)) {
+            return 'CARD (Visa/Mastercard) - collect at counter';
+        }
 
         return match ($code) {
             'cash'      => 'CASH - collect at counter',
@@ -343,11 +349,17 @@ class PushOrderToFoodics implements ShouldQueue
         };
     }
 
+    /** Kiosk orders are always paid at the cashier, whatever the method. */
+    private static function paidAtCounter(Order $order): bool
+    {
+        return $order->platform === \App\Support\ClientPlatform::KIOSK;
+    }
+
     /**
      * Register the app payment on the Foodics order so the POS shows the
      * tender type (Card / Apple Pay) and the amount as paid. Only for
-     * online payments — a cash order is unpaid until the counter takes the
-     * money. Needs the matching Foodics payment method id in the payment
+     * online payments — a cash order or a kiosk order is unpaid until the
+     * counter takes the money. Needs the matching Foodics payment method id in the payment
      * method's configuration (Dashboard -> Payment Methods) and
      * FOODICS_SEND_PAYMENTS=true; otherwise nothing is sent and the order
      * still carries the payment label in customer_notes.
@@ -364,7 +376,7 @@ class PushOrderToFoodics implements ShouldQueue
         $code = (string) ($method?->code ?? $order->payment_method ?? '');
         $amount = round((float) $order->total, 2);
 
-        if ($code === '' || $code === 'cash' || $amount <= 0) {
+        if ($code === '' || $code === 'cash' || $amount <= 0 || self::paidAtCounter($order)) {
             return [];
         }
 

@@ -87,7 +87,7 @@ class RefundService
                 'order_id'          => $order->id,
                 'type'              => 'void',
                 'amount'            => Money::toPiasters((float) $order->total),
-                'gateway'           => $order->payment_method === 'cash' ? 'cash' : 'mastercard',
+                'gateway'           => $this->gatewayName($order),
                 'gateway_reference' => $gatewayReference,
                 'gateway_status'    => 'voided',
                 'gateway_response'  => $gatewayResponse,
@@ -223,7 +223,7 @@ class RefundService
                 'order_id'          => $order->id,
                 'type'              => 'refund',
                 'amount'            => $amountPiasters,
-                'gateway'           => $order->payment_method === 'cash' ? 'cash' : 'mastercard',
+                'gateway'           => $this->gatewayName($order),
                 'gateway_reference' => $gatewayReference,
                 'gateway_status'    => 'refunded',
                 'gateway_response'  => $gatewayResponse,
@@ -233,6 +233,16 @@ class RefundService
         $this->activityLog->log(ActivityAction::UPDATE, $order, ['refund_status' => $order->getOriginal('refund_status')], ['refund_status' => $order->fresh()->refund_status, 'refund_id' => $refund->id], $admin->id);
 
         return $refund;
+    }
+
+    /** A kiosk card is taken on the branch's own card machine, never by our gateway. */
+    private function gatewayName(Order $order): string
+    {
+        return match (true) {
+            $order->payment_method === 'cash' => 'cash',
+            $order->platform === \App\Support\ClientPlatform::KIOSK => 'other',
+            default => 'mastercard',
+        };
     }
 
     /** The squad behind an order, if it was a squad order. */
