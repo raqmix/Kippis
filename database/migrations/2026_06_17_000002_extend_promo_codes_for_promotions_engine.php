@@ -47,12 +47,15 @@ return new class extends Migration
         // Make `code` nullable so auto-apply promos can exist without one.
         // MySQL keeps the UNIQUE index but allows multiple NULL rows by
         // default, which is exactly what we want.
-        DB::statement('ALTER TABLE promo_codes MODIFY code VARCHAR(255) NULL');
+        // SQLite (tests) stores these as plain strings already — no ALTER needed.
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            DB::statement('ALTER TABLE promo_codes MODIFY code VARCHAR(255) NULL');
 
-        // Widen discount_type from enum to a varchar so we can introduce
-        // new types (buy_x_get_y, free_item, free_delivery) without
-        // another enum-changing migration every time.
-        DB::statement('ALTER TABLE promo_codes MODIFY discount_type VARCHAR(40) NOT NULL');
+            // Widen discount_type from enum to a varchar so we can introduce
+            // new types (buy_x_get_y, free_item, free_delivery) without
+            // another enum-changing migration every time.
+            DB::statement('ALTER TABLE promo_codes MODIFY discount_type VARCHAR(40) NOT NULL');
+        }
 
         Schema::table('promo_codes', function (Blueprint $table) {
             $table->index(['auto_apply', 'active'], 'promo_codes_auto_apply_active_idx');
@@ -74,7 +77,9 @@ return new class extends Migration
             ]);
         });
 
-        DB::statement('ALTER TABLE promo_codes MODIFY code VARCHAR(255) NOT NULL');
-        DB::statement("ALTER TABLE promo_codes MODIFY discount_type ENUM('percentage', 'fixed') NOT NULL");
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            DB::statement('ALTER TABLE promo_codes MODIFY code VARCHAR(255) NOT NULL');
+            DB::statement("ALTER TABLE promo_codes MODIFY discount_type ENUM('percentage', 'fixed') NOT NULL");
+        }
     }
 };

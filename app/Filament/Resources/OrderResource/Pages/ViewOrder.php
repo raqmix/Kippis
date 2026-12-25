@@ -40,7 +40,7 @@ class ViewOrder extends ViewRecord
      */
     private function canRefund(): bool
     {
-        return $this->record->status === 'completed'
+        return in_array($this->record->status, ['completed', 'cancelled'], true)
             && $this->record->refund_status !== 'full';
     }
 

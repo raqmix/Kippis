@@ -13,13 +13,16 @@ return new class extends Migration
         // 'awaiting_payments' fires after the host hits Checkout & shares are
         // notified; 'partially_paid' once at least one resolves; 'checked_out'
         // remains the terminal success state.
-        DB::statement("
-            ALTER TABLE squad_sessions
-            MODIFY COLUMN status ENUM(
-                'open', 'locked', 'awaiting_payments', 'partially_paid',
-                'checked_out', 'cancelled'
-            ) NOT NULL DEFAULT 'open'
-        ");
+        // SQLite (tests) stores enums as plain strings — no ALTER needed there.
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            DB::statement("
+                ALTER TABLE squad_sessions
+                MODIFY COLUMN status ENUM(
+                    'open', 'locked', 'awaiting_payments', 'partially_paid',
+                    'checked_out', 'cancelled'
+                ) NOT NULL DEFAULT 'open'
+            ");
+        }
 
         Schema::table('squad_sessions', function (Blueprint $table) {
             $table->timestamp('payment_deadline_at')->nullable()->after('locked_at');
@@ -33,11 +36,13 @@ return new class extends Migration
             $table->dropColumn(['payment_deadline_at', 'payment_method']);
         });
 
-        DB::statement("
-            ALTER TABLE squad_sessions
-            MODIFY COLUMN status ENUM(
-                'open', 'locked', 'checked_out', 'cancelled'
-            ) NOT NULL DEFAULT 'open'
-        ");
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            DB::statement("
+                ALTER TABLE squad_sessions
+                MODIFY COLUMN status ENUM(
+                    'open', 'locked', 'checked_out', 'cancelled'
+                ) NOT NULL DEFAULT 'open'
+            ");
+        }
     }
 };

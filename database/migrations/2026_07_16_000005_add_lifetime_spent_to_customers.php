@@ -32,17 +32,30 @@ return new class extends Migration
         // reversal happens live via RefundService going forward; for
         // historical rows we accept the small overcount rather than
         // reconstruct every refund reversal.
-        DB::statement("
-            UPDATE customers c
-            LEFT JOIN (
-                SELECT customer_id, SUM(CAST(ROUND(total * 100) AS UNSIGNED)) AS spent
-                FROM orders
-                WHERE customer_id IS NOT NULL
-                  AND status = 'completed'
-                GROUP BY customer_id
-            ) o ON o.customer_id = c.id
-            SET c.lifetime_spent_piasters = COALESCE(o.spent, 0)
-        ");
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            DB::statement("
+                UPDATE customers c
+                LEFT JOIN (
+                    SELECT customer_id, SUM(CAST(ROUND(total * 100) AS UNSIGNED)) AS spent
+                    FROM orders
+                    WHERE customer_id IS NOT NULL
+                      AND status = 'completed'
+                    GROUP BY customer_id
+                ) o ON o.customer_id = c.id
+                SET c.lifetime_spent_piasters = COALESCE(o.spent, 0)
+            ");
+        } else {
+            // SQLite (tests): no UPDATE..JOIN; a correlated subquery does it.
+            DB::statement("
+                UPDATE customers
+                SET lifetime_spent_piasters = COALESCE((
+                    SELECT SUM(CAST(ROUND(total * 100) AS INTEGER))
+                    FROM orders
+                    WHERE orders.customer_id = customers.id
+                      AND orders.status = 'completed'
+                ), 0)
+            ");
+        }
     }
 
     public function down(): void

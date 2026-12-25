@@ -100,12 +100,15 @@ class RefundService
     }
 
     /**
-     * Full refund of a completed order.
+     * Full refund of a completed order, or of a cancelled one whose payment
+     * was captured (e.g. the branch rejected an Apple Pay order after the
+     * card was charged — nothing refunds it automatically, so the admin
+     * must be able to send the money back from here).
      */
     public function refundFull(Order $order, Admin $admin, string $reason): Refund
     {
-        if ($order->status !== 'completed') {
-            throw new \DomainException('Only completed orders can be refunded.');
+        if (! in_array($order->status, ['completed', 'cancelled'], true)) {
+            throw new \DomainException('Only completed or cancelled orders can be refunded.');
         }
 
         if ($order->refund_status !== 'none') {
@@ -122,8 +125,8 @@ class RefundService
      */
     public function refundPartial(Order $order, Admin $admin, int $amountPiasters, string $reason): Refund
     {
-        if ($order->status !== 'completed') {
-            throw new \DomainException('Only completed orders can be refunded.');
+        if (! in_array($order->status, ['completed', 'cancelled'], true)) {
+            throw new \DomainException('Only completed or cancelled orders can be refunded.');
         }
 
         $totalPiasters = Money::toPiasters((float) $order->total);
