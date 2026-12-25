@@ -44,6 +44,9 @@ class TerminalPaymentService
     /** An order Foodics keeps refusing gets one new job per this many minutes. */
     private const REPUSH_EVERY_MINUTES = 30;
 
+    /** In total per order: Foodics may have taken it and only the answer got lost. */
+    private const MAX_REPUSHES = 2;
+
     public function __construct(private readonly KioskFoodicsPush $foodicsPush)
     {
     }
@@ -300,6 +303,7 @@ class TerminalPaymentService
     {
         $this->pushPaidOrders();
         $this->cancelAbandonedOrders();
+        $this->returnPromoOfDeletedOrders();
         $this->alertUnresolvedAttempts();
     }
 
@@ -315,9 +319,16 @@ class TerminalPaymentService
             ->pluck('id');
 
         foreach ($ids as $id) {
-            if (Cache::add("kiosk-terminal-repush:{$id}", 1, now()->addMinutes(self::REPUSH_EVERY_MINUTES))) {
+            if (! Cache::add("kiosk-terminal-repush:{$id}", 1, now()->addMinutes(self::REPUSH_EVERY_MINUTES))) {
+                continue;
+            }
+            // The count is on the order, so a cache flush cannot reset it.
+            if (Order::whereKey($id)->where('foodics_repushes', '<', self::MAX_REPUSHES)->increment('foodics_repushes')) {
                 Log::warning('KIOSK_TERMINAL_ORDER_REPUSHED', ['order_id' => $id]);
                 PushOrderToFoodics::dispatch($id);
+            } elseif (Order::whereKey($id)->where('foodics_repushes', self::MAX_REPUSHES)->increment('foodics_repushes')) {
+                // One past the cap marks that this was said.
+                Log::critical('KIOSK_TERMINAL_PAID_ORDER_NOT_IN_FOODICS', ['order_id' => $id]);
             }
         }
     }
@@ -336,6 +347,30 @@ class TerminalPaymentService
                     // Paid, or a new attempt started, since the query: leave it.
                 }
             });
+    }
+
+    /**
+     * An unpaid order an admin deleted is never cancelled above. Cancelling it
+     * here gives its promo use back, and only once.
+     */
+    private function returnPromoOfDeletedOrders(): void
+    {
+        $ids = Order::onlyTrashed()
+            ->where('payment_channel', Order::CHANNEL_TERMINAL)
+            ->where('status', 'pending_payment')
+            ->whereDoesntHave('terminalPayments', fn ($q) => $q->whereIn('status', Attempt::UNRESOLVED))
+            ->pluck('id');
+
+        foreach ($ids as $id) {
+            DB::transaction(function () use ($id) {
+                $order = Order::withTrashed()->lockForUpdate()->find($id);
+                if (! $order?->trashed() || $order->status !== 'pending_payment' || $order->hasUnresolvedTerminalPayment()) {
+                    return;
+                }
+                $order->updateQuietly(['status' => 'cancelled']);
+                $this->givePromoUseBack($order);
+            }, 3);
+        }
     }
 
     private function alertUnresolvedAttempts(): void

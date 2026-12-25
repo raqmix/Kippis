@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Widgets\SalesStatsWidget;
 use App\Core\Models\Admin;
 use App\Core\Models\KioskTerminalPayment;
 use App\Core\Models\Order;
@@ -608,6 +609,49 @@ class KioskTerminalPaymentTest extends TestCase
         $this->answer($order, $this->attempt($order), 'declined', ['source' => 'staff'])->assertOk();
 
         $this->pay($order, 'cancel')->assertOk()->assertJsonPath('data.state', 'cancelled');
+    }
+
+    // ----- settle job and figures -----------------------------------------
+
+    public function test_a_paid_order_is_pushed_again_twice_at_most(): void
+    {
+        $this->fakeFoodics();
+        $order = $this->order();
+        $this->answer($order, $this->attempt($order), 'approved')->assertOk();
+        // As if Foodics took it and the answer was lost.
+        $order->fresh()->forceFill(['foodics_order_id' => null, 'foodics_pushed_at' => null])->saveQuietly();
+        Queue::fake();
+
+        foreach (range(1, 6) as $_) {
+            $this->travel(31)->minutes();
+            Cache::flush();
+            $this->settle();
+        }
+
+        Queue::assertPushed(PushOrderToFoodics::class, 2);
+        $this->assertCritical('KIOSK_TERMINAL_PAID_ORDER_NOT_IN_FOODICS', 1);
+    }
+
+    public function test_a_deleted_unpaid_order_gives_the_promo_use_back_once(): void
+    {
+        $promo = $this->promo();
+        $order = $this->order(['promo_code' => 'KIOSK10']);
+        $promo->increment('used_count'); // another customer
+        $order->delete();
+
+        $this->settle();
+        $this->settle();
+
+        $this->assertSame(1, $promo->fresh()->used_count);
+        $this->assertNeverReachedBranch();
+    }
+
+    public function test_the_total_orders_figure_leaves_unpaid_card_orders_out(): void
+    {
+        $this->order();
+        $method = new \ReflectionMethod(SalesStatsWidget::class, 'getStats');
+
+        $this->assertSame(0, $method->invoke(new SalesStatsWidget())[2]->getValue());
     }
 
     // ----- pay at the cashier and cancel ----------------------------------
