@@ -98,6 +98,10 @@ return [
     'no_refunds' => 'No refunds issued for this order.',
 
     'ticket_information' => 'Ticket Information',
+    'payment_alerts' => 'Payment alerts',
+    'alert_emails' => 'Alert emails',
+    'alert_emails_help' => 'Comma-separated. Emailed when a payment is stuck or an order does not reach Foodics. Empty = no alerts.',
+    'alert_emails_invalid' => 'Not an email address: :email',
     'contact_information' => 'Contact Information',
     'contact_information_description' => 'Enter the contact details of the ticket creator',
     'ticket_details' => 'Ticket Details',

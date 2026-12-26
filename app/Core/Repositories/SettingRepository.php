@@ -3,17 +3,27 @@
 namespace App\Core\Repositories;
 
 use App\Core\Models\Setting;
+use App\Services\Alerts\PaymentAlerts;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 
 class SettingRepository
 {
+    /** Admin-only: these settings APIs need no login. */
+    private const PRIVATE_KEYS = [PaymentAlerts::RECIPIENTS_SETTING];
+
+    private function publicSettings(): Builder
+    {
+        return Setting::query()->whereNotIn('key', self::PRIVATE_KEYS);
+    }
+
     /**
      * Get paginated settings with filters.
      */
     public function getPaginated(array $filters = [], int $perPage = 15): LengthAwarePaginator
     {
-        $query = Setting::query();
+        $query = $this->publicSettings();
 
         // Filter by group
         if (isset($filters['group'])) {
@@ -54,7 +64,7 @@ class SettingRepository
      */
     public function getAllGrouped(array $filters = []): array
     {
-        $query = Setting::query();
+        $query = $this->publicSettings();
 
         if (isset($filters['group'])) {
             $query->where('group', $filters['group']);
@@ -79,7 +89,7 @@ class SettingRepository
      */
     public function getByGroup(string $group): array
     {
-        $settings = Setting::where('group', $group)
+        $settings = $this->publicSettings()->where('group', $group)
             ->orderBy('key')
             ->get();
 
@@ -96,7 +106,7 @@ class SettingRepository
      */
     public function getByKey(string $key, $default = null)
     {
-        $setting = Setting::where('key', $key)->first();
+        $setting = $this->publicSettings()->where('key', $key)->first();
 
         if (!$setting) {
             return $default;
@@ -110,7 +120,7 @@ class SettingRepository
      */
     public function getByKeys(array $keys): array
     {
-        $settings = Setting::whereIn('key', $keys)->get();
+        $settings = $this->publicSettings()->whereIn('key', $keys)->get();
 
         $result = [];
         foreach ($settings as $setting) {

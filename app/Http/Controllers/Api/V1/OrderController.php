@@ -378,6 +378,8 @@ class OrderController extends Controller
         }
 
         if ($result['success'] ?? false) {
+            $claim->charged();
+
             return $result;
         }
 
