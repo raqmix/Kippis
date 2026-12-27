@@ -133,7 +133,9 @@ class StoreController extends Controller
         $request->validate([
             'latitude' => 'nullable|numeric|min:-90|max:90',
             'longitude' => 'nullable|numeric|min:-180|max:180',
-            'sort' => 'nullable|in:nearest,name',
+            // The app sends "newest" when it has no location (all versions up to 1.0.9);
+            // everything except "nearest" is listed by name.
+            'sort' => 'nullable|in:nearest,name,newest,popular',
             'page' => 'nullable|integer|min:1',
             'per_page' => 'nullable|integer|min:1|max:100',
         ]);
