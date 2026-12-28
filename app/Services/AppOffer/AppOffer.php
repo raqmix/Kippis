@@ -70,7 +70,7 @@ class AppOffer
     public function openTo(?int $customerId): bool
     {
         return $this->enabled()
-            && (! $this->firstOrderOnly() || $customerId === null || ! Order::customerHasOrdered($customerId));
+            && (! $this->firstOrderOnly() || $customerId === null || ! Order::customerHasOrderedOutsideKiosk($customerId));
     }
 
     /** EGP off for a discountable base, rounded to piasters. */

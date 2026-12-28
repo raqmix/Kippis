@@ -256,92 +256,29 @@ class OrderRepository
         ?string $posCode = null,
         ?string $idempotencyKey = null
     ): Order {
-        $paymentMethod = PaymentMethod::where('code', $paymentMethodCode)->first();
-        if (!$paymentMethod) {
-            throw new \InvalidArgumentException("Invalid payment method: {$paymentMethodCode}");
-        }
+        $paymentMethod = $this->kioskPaymentMethod($paymentMethodCode);
+        ['subtotal' => $subtotal, 'lines' => $lines] = $this->priceKioskItems($items);
 
-        // Recompute every line price from the catalog — never trust client prices.
-        $subtotal = 0.0;
-        $snapshotItems = [];
-        foreach ($items as $item) {
-            $quantity = max(1, (int) ($item['quantity'] ?? 1));
-            $unitPrice = $this->computeLineUnitPrice($item);
-            $subtotal += $unitPrice * $quantity;
+        // Recompute the promo discount against the server subtotal.
+        $promoCodeModel = $this->resolveKioskPromo($promoCode, $subtotal);
+        $discount = $promoCodeModel
+            ? round(min($promoCodeModel->calculateDiscount($subtotal), $subtotal), 2)
+            : 0.0;
 
-            $snapshotItems[] = [
-                'product_id' => $item['product_id'] ?? null,
-                'item_type' => $item['item_type'] ?? 'product',
-                'name' => $item['name'] ?? 'Unknown',
-                'image' => $item['image'] ?? null,
-                'quantity' => $quantity,
-                'price' => $unitPrice,
-                'modifiers' => $item['modifiers'] ?? null,
-                'configuration' => $item['configuration'] ?? null,
-                'note' => $item['note'] ?? null,
-            ];
-        }
-        $subtotal = round($subtotal, 2);
-
-        // Resolve the promo and recompute its discount against the server subtotal.
-        $discount = 0.0;
-        $promoCodeModel = null;
-        if ($promoCode) {
-            $promoCodeModel = PromoCode::where('code', strtoupper($promoCode))
-                ->valid()
-                ->first();
-
-            if ($promoCodeModel) {
-                if ($subtotal < (float) $promoCodeModel->minimum_order_amount) {
-                    throw new \InvalidArgumentException("Minimum order amount not met for promo code");
-                }
-                $discount = round(min($promoCodeModel->calculateDiscount($subtotal), $subtotal), 2);
-            }
-        }
-
-        $total = round($subtotal - $discount, 2);
-
-        // For cash payments with POS code, set status to pending_payment
-        // Order will be updated to 'received' when cashier confirms payment
-        $status = ($paymentMethodCode === 'cash' && $posCode) ? 'pending_payment' : 'received';
-
-        $pickupCode = $this->generatePickupCode();
-
-        return DB::transaction(function () use (
-            $storeId,
-            $status,
-            $total,
-            $subtotal,
-            $discount,
-            $paymentMethodCode,
-            $paymentMethod,
-            $posCode,
-            $pickupCode,
-            $snapshotItems,
-            $items,
-            $promoCodeModel,
-            $idempotencyKey
-        ) {
-            $order = Order::create([
-                'store_id' => $storeId,
+        $attributes = array_merge(
+            $this->kioskOrderAttributes($storeId, $items, $lines, $paymentMethod, $posCode, $idempotencyKey),
+            [
                 'customer_id' => null, // Guest order for kiosk
-                'status' => $status,
-                'total' => $total,
+                'total' => round($subtotal - $discount, 2),
                 'subtotal' => $subtotal,
                 'discount' => $discount,
-                'payment_method' => $paymentMethodCode, // Keep for backward compatibility
-                'payment_method_id' => $paymentMethod->id,
-                'pos_code' => $posCode, // 4-digit code for cash POS processing
-                'pickup_code' => $pickupCode,
-                'idempotency_key' => $idempotencyKey,
-                'items_snapshot' => $snapshotItems,
-                'modifiers_snapshot' => array_map(function ($item) {
-                    return $item['modifiers'] ?? null;
-                }, $items),
                 'promo_code_id' => $promoCodeModel?->id,
                 'promo_discount' => $discount,
-                'platform' => \App\Support\ClientPlatform::KIOSK,
-            ]);
+            ],
+        );
+
+        return DB::transaction(function () use ($attributes, $promoCodeModel) {
+            $order = Order::create($attributes);
 
             // Increment promo code usage count (for guest orders, don't track customer usage)
             if ($promoCodeModel) {
@@ -353,6 +290,91 @@ class OrderRepository
 
             return $order;
         });
+    }
+
+    /** @throws \InvalidArgumentException */
+    public function kioskPaymentMethod(string $code): PaymentMethod
+    {
+        return PaymentMethod::where('code', $code)->first()
+            ?? throw new \InvalidArgumentException("Invalid payment method: {$code}");
+    }
+
+    /**
+     * Recompute every kiosk line price from the catalog — never trust client
+     * prices. Shared by guest and member (KIP-51) kiosk orders.
+     *
+     * @return array{subtotal: float, lines: array<int, array<string, mixed>>} lines as stored in items_snapshot
+     *
+     * @throws \InvalidArgumentException|AppOnlyProductException
+     */
+    public function priceKioskItems(array $items): array
+    {
+        $subtotal = 0.0;
+        $lines = [];
+        foreach ($items as $item) {
+            $quantity = max(1, (int) ($item['quantity'] ?? 1));
+            $unitPrice = $this->computeLineUnitPrice($item);
+            $subtotal += $unitPrice * $quantity;
+
+            $lines[] = [
+                'product_id' => $item['product_id'] ?? null,
+                'item_type' => $item['item_type'] ?? 'product',
+                'name' => $item['name'] ?? 'Unknown',
+                'image' => $item['image'] ?? null,
+                'quantity' => $quantity,
+                'price' => $unitPrice,
+                'modifiers' => $item['modifiers'] ?? null,
+                'configuration' => $item['configuration'] ?? null,
+                'note' => $item['note'] ?? null,
+            ];
+        }
+
+        return ['subtotal' => round($subtotal, 2), 'lines' => $lines];
+    }
+
+    /**
+     * The promo a kiosk typed in. An unknown or expired code is ignored.
+     *
+     * @throws \InvalidArgumentException below the code's minimum order amount
+     */
+    public function resolveKioskPromo(?string $promoCode, float $subtotal): ?PromoCode
+    {
+        $promo = $promoCode
+            ? PromoCode::where('code', strtoupper($promoCode))->valid()->first()
+            : null;
+
+        if ($promo && $subtotal < (float) $promo->minimum_order_amount) {
+            throw new \InvalidArgumentException("Minimum order amount not met for promo code");
+        }
+
+        return $promo;
+    }
+
+    /** Order columns every kiosk order has; the caller adds the customer and the money. */
+    public function kioskOrderAttributes(
+        int $storeId,
+        array $items,
+        array $lines,
+        PaymentMethod $paymentMethod,
+        ?string $posCode,
+        ?string $idempotencyKey,
+    ): array {
+        return [
+            'store_id' => $storeId,
+            // For cash payments with POS code, set status to pending_payment
+            // Order will be updated to 'received' when cashier confirms payment
+            'status' => ($paymentMethod->code === 'cash' && $posCode) ? 'pending_payment' : 'received',
+            'payment_method' => $paymentMethod->code, // Keep for backward compatibility
+            'payment_method_id' => $paymentMethod->id,
+            'pos_code' => $posCode, // 4-digit code for cash POS processing
+            'pickup_code' => $this->generatePickupCode(),
+            'idempotency_key' => $idempotencyKey,
+            'items_snapshot' => $lines,
+            'modifiers_snapshot' => array_map(function ($item) {
+                return $item['modifiers'] ?? null;
+            }, $items),
+            'platform' => \App\Support\ClientPlatform::KIOSK,
+        ];
     }
 
     /**

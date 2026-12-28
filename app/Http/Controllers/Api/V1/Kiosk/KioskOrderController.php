@@ -6,10 +6,13 @@ use App\Core\Models\Order;
 use App\Core\Repositories\CartRepository;
 use App\Core\Repositories\OrderRepository;
 use App\Exceptions\AppOnlyProductException;
+use App\Http\Controllers\Concerns\HandlesKioskItems;
 use App\Http\Controllers\Controller;
+use App\Http\Exceptions\ApiException;
 use App\Http\Resources\Api\V1\OrderResource;
 use App\Integrations\Foodics\Services\FoodicsClient;
 use App\Jobs\PushOrderToFoodics;
+use App\Services\Kiosk\KioskMemberService;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -20,6 +23,8 @@ use Illuminate\Support\Facades\Log;
  */
 class KioskOrderController extends Controller
 {
+    use HandlesKioskItems;
+
     /** Request header carrying the kiosk's per-checkout idempotency key. */
     public const IDEMPOTENCY_HEADER = 'Idempotency-Key';
 
@@ -34,18 +39,21 @@ class KioskOrderController extends Controller
 
     public function __construct(
         private OrderRepository $orderRepository,
-        private CartRepository $cartRepository
+        private CartRepository $cartRepository,
+        private KioskMemberService $memberService
     ) {
     }
 
     /**
      * Checkout cart and create guest order for kiosk
      *
-     * Creates an order from locally managed cart items. Order will have customer_id = null (guest order).
+     * Creates an order from locally managed cart items. Order will have customer_id = null (guest order),
+     * unless `member` is sent (KIP-51): then it belongs to the customer who scanned their app QR.
      *
      * @bodyParam payment_method string required Payment method. Options: `cash`, `card`, `online`. Example: cash
      * @bodyParam items array required Array of cart items. Each item should have: product_id, item_type, name, quantity, modifiers (optional), configuration (optional), note (optional). Prices are recomputed server-side and any client-supplied price/subtotal/discount/total is ignored.
      * @bodyParam promo_code string optional Promo code to apply
+     * @bodyParam member object optional {qr, points?, gift?: {kind, id}, expected_total}. Answers 409 MEMBER_TOTAL_CHANGED when the total differs from expected_total.
      *
      * @header Idempotency-Key Optional opaque key (the kiosk sends a UUID v4) per checkout attempt. A repeat with the same key at the same store within 24 hours returns the original order (same 201 body, header `Idempotent-Replayed: true`) without creating or pushing a new one. Max 100 characters. Example: 3f0c7a52-8a43-4f0e-9a51-2d4c1f6b9e10
      *
@@ -96,20 +104,15 @@ class KioskOrderController extends Controller
         // Money fields (items.*.price, subtotal, discount, total) are accepted for
         // backward compatibility but ignored — prices are recomputed server-side.
         $rules = [
-            'items' => 'required|array|min:1',
-            'items.*.product_id' => 'nullable|integer|exists:products,id',
-            'items.*.item_type' => 'required|string|in:product,mix,creator_mix',
-            'items.*.name' => 'required|string|max:255',
-            'items.*.quantity' => 'required|integer|min:1',
-            'items.*.price' => 'sometimes|nullable|numeric|min:0',
-            'items.*.modifiers' => 'nullable|array',
-            'items.*.configuration' => 'nullable|array',
-            'items.*.note' => 'nullable|string|max:1000',
             'subtotal' => 'sometimes|nullable|numeric|min:0',
             'discount' => 'sometimes|nullable|numeric|min:0',
             'total' => 'sometimes|nullable|numeric|min:0',
             'promo_code' => 'nullable|string|max:50',
-        ];
+            // KIP-51: the customer who scanned their app QR.
+            'member' => 'nullable|array|required_array_keys:qr,expected_total',
+            'member.qr' => 'required_with:member|string|max:255',
+            'member.expected_total' => 'required_with:member|numeric|min:0',
+        ] + $this->kioskItemRules() + $this->kioskMemberRules('member.');
         
         // pos_code is the legacy "tell counter staff this 4-digit code so they
         // ring the cash sale on the Foodics POS" handoff. With the kiosk now
@@ -128,37 +131,38 @@ class KioskOrderController extends Controller
             return apiError('CART_EMPTY', 'cart_empty', 400);
         }
 
-        // The kiosk caches its catalog, so an item switched off at this
-        // branch after the last refresh can still be in the cart.
-        // Inactive products keep their existing 400 from the repository.
-        $unavailableResponse = $this->guardItemsAvailableAtStore(
-            collect($items)
-                ->map(fn ($item) => $this->availabilityLine(
-                    $item['item_type'] ?? null,
-                    $item['product_id'] ?? null,
-                    $item['configuration'] ?? null,
-                    $item['name'] ?? null
-                ))
-                ->values(),
-            (int) $store->id,
-            requireActive: false
-        );
+        $unavailableResponse = $this->guardKioskItems($items, (int) $store->id);
         if ($unavailableResponse) {
             return $unavailableResponse;
         }
+
+        $member = $request->input('member');
 
         try {
             // Create guest order directly from items. Prices/totals are recomputed
             // server-side inside the repository — client money fields are ignored.
             try {
-                $order = $this->orderRepository->createFromItems(
-                    $store->id,
-                    $items,
-                    $paymentMethod,
-                    $promoCode,
-                    $posCode,
-                    $idempotencyKey
-                );
+                $order = $member
+                    ? $this->memberService->createOrder(
+                        $this->memberService->walletForQr($member['qr']),
+                        $store,
+                        $items,
+                        $paymentMethod,
+                        $promoCode,
+                        $posCode,
+                        $idempotencyKey,
+                        (int) ($member['points'] ?? 0),
+                        $this->kioskGift($member['gift'] ?? null),
+                        (float) $member['expected_total'],
+                    )
+                    : $this->orderRepository->createFromItems(
+                        $store->id,
+                        $items,
+                        $paymentMethod,
+                        $promoCode,
+                        $posCode,
+                        $idempotencyKey
+                    );
             } catch (UniqueConstraintViolationException $e) {
                 // A concurrent request with the same key won the insert (the
                 // unique index on store_id + idempotency_key). Ours rolled
@@ -173,6 +177,11 @@ class KioskOrderController extends Controller
                 return $this->checkoutResponse($winner, replayed: true);
             }
 
+            // A duplicate member checkout that waited for the first one.
+            if (! $order->wasRecentlyCreated) {
+                return $this->checkoutResponse($order, replayed: true);
+            }
+
             // Push to Foodics inline so the kiosk can print the Foodics POS
             // number on the receipt right away. Bounded by a short timeout
             // (kiosk customers can't wait the global 30s ceiling); on any
@@ -182,11 +191,24 @@ class KioskOrderController extends Controller
             $order->refresh();
 
             return $this->checkoutResponse($order);
+        } catch (ApiException $e) {
+            return apiError($e->getErrorCode(), $e->getMessage(), $e->getStatusCode());
         } catch (AppOnlyProductException $e) {
             return apiError('APP_ONLY_PRODUCT', 'app_only_product', 422);
         } catch (\InvalidArgumentException $e) {
             return apiError('INVALID_DATA', $e->getMessage(), 400);
         } catch (\Exception $e) {
+            if ($member) {
+                // Class and place only: a database message carries customer data.
+                Log::error('KIOSK_MEMBER_CHECKOUT_FAILED', [
+                    'store_id' => $store->id,
+                    'error_class' => $e::class,
+                    'at' => basename($e->getFile()) . ':' . $e->getLine(),
+                ]);
+
+                return apiError('ERROR', 'kiosk_member_failed', 500);
+            }
+
             return apiError('ERROR', $e->getMessage(), 500);
         }
     }
@@ -198,13 +220,17 @@ class KioskOrderController extends Controller
      */
     private function checkoutResponse(Order $order, bool $replayed = false): JsonResponse
     {
-        $response = apiSuccess([
+        $data = [
             'order_id' => $order->id,
             'pickup_code' => $order->pickup_code,
             'total' => (float) $order->total,
             'foodics_reference' => $order->foodics_reference,
             'foodics_order_id' => $order->foodics_order_id,
-        ], 'order_created', 201);
+        ];
+        if ($order->customer_id) {
+            $data['member'] = $this->memberService->orderSummary($order);
+        }
+        $response = apiSuccess($data, 'order_created', 201);
 
         if ($replayed) {
             $response->headers->set('Idempotent-Replayed', 'true');

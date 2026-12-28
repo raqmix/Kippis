@@ -6,7 +6,6 @@ use App\Core\Models\Customer;
 use App\Core\Models\FoodicsModifierOption;
 use App\Core\Models\Order;
 use App\Core\Models\Product;
-use App\Integrations\Foodics\Exceptions\FoodicsException;
 use App\Integrations\Foodics\Exceptions\FoodicsForbiddenException;
 use App\Integrations\Foodics\Exceptions\FoodicsNotFoundException;
 use App\Integrations\Foodics\Exceptions\FoodicsUnauthorizedException;
@@ -32,6 +31,9 @@ use Illuminate\Support\Str;
 class PushOrderToFoodics implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
+
+    /** Most of the kiosk's inline time budget the customer sync may use. */
+    private const INLINE_CUSTOMER_SYNC_SECONDS = 3.0;
 
     /** Retry up to 5 times across ~45 minutes for transient failures. */
     public int $tries = 5;
@@ -105,7 +107,12 @@ class PushOrderToFoodics implements ShouldQueue
         // for this customer so subsequent orders attach to the same profile.
         // Non-fatal: if Foodics rejects, the order still pushes without it.
         if ($order->customer && ! $order->customer->foodics_customer_id) {
-            $this->lazyCreateFoodicsCustomer($client, $order->customer);
+            // Inside a kiosk checkout it gets only part of the time budget,
+            // so a slow customer sync can't cost the order its push.
+            $this->lazyCreateFoodicsCustomer(
+                $client->withShareOfDeadline(self::INLINE_CUSTOMER_SYNC_SECONDS),
+                $order->customer
+            );
             $order->refresh();
         }
 
@@ -313,9 +320,11 @@ class PushOrderToFoodics implements ShouldQueue
         if ($order->customer) {
             if ($order->customer->foodics_customer_id) {
                 $payload['customer_id'] = $order->customer->foodics_customer_id;
-            } else {
+            } elseif ($order->platform !== \App\Support\ClientPlatform::KIOSK) {
                 // Fallback when lazy sync didn't land a foodics_customer_id —
                 // ship the contact info inline so the branch still has it.
+                // Not for the kiosk: the customer is at the counter, and
+                // Foodics refusing the contact would refuse the order.
                 $payload['customer'] = array_merge([
                     'name' => $order->customer->name,
                     'email' => $order->customer->email,
@@ -335,6 +344,11 @@ class PushOrderToFoodics implements ShouldQueue
     public static function paymentLabel(Order $order): string
     {
         $code = (string) ($order->paymentMethod?->code ?? $order->payment_method ?? '');
+
+        // A member's points or gift can cover a kiosk order in full (KIP-51).
+        if (self::paidAtCounter($order) && $order->customer_id && (float) $order->total <= 0) {
+            return 'NOTHING TO COLLECT - covered by points/gift';
+        }
 
         if ($code !== '' && $code !== 'cash' && self::paidAtCounter($order)) {
             return 'CARD (Visa/Mastercard) - collect at counter';
@@ -447,7 +461,7 @@ class PushOrderToFoodics implements ShouldQueue
                 'name'  => $customer->name,
                 'email' => $customer->email,
             ], self::foodicsPhoneFields($customer->phone, $customer->country_code)));
-        } catch (FoodicsException $e) {
+        } catch (\Throwable $e) {
             Log::warning('FOODICS_CUSTOMER_CREATE_FAILED', [
                 'customer_id' => $customer->id,
                 'error_class' => $e::class,
@@ -468,7 +482,15 @@ class PushOrderToFoodics implements ShouldQueue
         $foodicsCustomerId = $data['id'] ?? null;
 
         if ($foodicsCustomerId !== null) {
-            $customer->update(['foodics_customer_id' => (string) $foodicsCustomerId]);
+            try {
+                $customer->update(['foodics_customer_id' => (string) $foodicsCustomerId]);
+            } catch (\Throwable $e) {
+                Log::warning('FOODICS_CUSTOMER_SAVE_FAILED', [
+                    'customer_id' => $customer->id,
+                    'error_class' => $e::class,
+                ]);
+                return;
+            }
             Log::info('FOODICS_CUSTOMER_CREATED', [
                 'customer_id' => $customer->id,
                 'foodics_customer_id' => $foodicsCustomerId,

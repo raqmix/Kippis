@@ -168,12 +168,24 @@ class Order extends Model
 
     /**
      * Has this customer placed an order before? Cancelled and unpaid orders
-     * don't count: no sale happened. Decides every "first order" offer.
+     * don't count: no sale happened. Decides every "first order" promotion.
      */
     public static function customerHasOrdered(int $customerId): bool
     {
         return static::where('customer_id', $customerId)
             ->whereNotIn('status', ['cancelled', 'pending_payment'])
+            ->exists();
+    }
+
+    /**
+     * The same outside the kiosk, for the first-order APP offer: a kiosk
+     * order must not use that one up. Orders without a platform count.
+     */
+    public static function customerHasOrderedOutsideKiosk(int $customerId): bool
+    {
+        return static::where('customer_id', $customerId)
+            ->whereNotIn('status', ['cancelled', 'pending_payment'])
+            ->where(fn ($q) => $q->whereNull('platform')->orWhere('platform', '!=', \App\Support\ClientPlatform::KIOSK))
             ->exists();
     }
 }

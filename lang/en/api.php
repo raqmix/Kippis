@@ -87,4 +87,15 @@ return [
     'payment_in_progress' => 'A payment for this cart is already being processed. Please wait a few minutes and check your orders before you try again.',
     'payment_unconfirmed' => 'We couldn\'t confirm your payment with the bank. Check your orders before you try again, or contact us.',
     'payment_gateway_error' => 'We couldn\'t reach the bank. Please try again.',
+
+    // Kiosk member (KIP-51)
+    'wallet_not_found' => 'We could not find this QR code. Refresh it in the app and try again.',
+    'redemption_disabled' => 'Points can not be used right now.',
+    'insufficient_points' => 'Not enough points.',
+    'points_cap_exceeded' => 'This is more points than one order can use.',
+    'gift_unavailable' => 'This gift is not available here.',
+    'gift_not_in_order' => 'Add the gift item to the order first.',
+    'member_total_changed' => 'The total has changed. Please check it and try again.',
+    'kiosk_member_failed' => 'Something went wrong. Please try again.',
+    'too_many_requests' => 'Too many tries. Please wait a moment.',
 ];

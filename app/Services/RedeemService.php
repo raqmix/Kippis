@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Core\Models\Customer;
 use App\Core\Models\CustomerRedeemWallet;
+use App\Core\Models\LoyaltyWallet;
 use App\Core\Models\RedeemItem;
 use App\Core\Models\Setting;
 use App\Core\Repositories\LoyaltyWalletRepository;
@@ -21,7 +22,7 @@ class RedeemService
      * in customer_redeem_wallet they apply at cart later.
      *
      * Locked per (customer, item) so a double-tap can't double-deduct.
-     * All caps are checked AFTER the lock for race safety.
+     * All caps are checked AFTER the locks for race safety.
      */
     public function claim(Customer $customer, RedeemItem $item, ?int $storeId = null): CustomerRedeemWallet
     {
@@ -35,56 +36,86 @@ class RedeemService
         }
 
         try {
-            $item->loadMissing('stores');
+            $this->loyaltyRepo->getOrCreateForCustomer($customer->id);
 
-            if (! $item->is_active) {
-                throw new \DomainException('This reward is no longer available.');
-            }
-
-            // Per-branch eligibility check matches the AvailableAt scope.
-            if ($storeId !== null && $item->stores->isNotEmpty()
-                && ! $item->stores->contains('id', $storeId)) {
-                throw new \DomainException('This reward is not available at this branch.');
-            }
-
-            $this->enforceCaps($customer, $item);
-
-            $wallet = $this->loyaltyRepo->getOrCreateForCustomer($customer->id);
-
-            return DB::transaction(function () use ($customer, $item, $wallet) {
-                // deductPoints throws DomainException on insufficient
-                // balance — we let that bubble up, the controller
-                // surfaces it to the client as 422.
-                $this->loyaltyRepo->deductPoints(
-                    $wallet,
-                    $item->points_cost,
-                    'redeemed',
-                    'Redeemed: ' . $item->getTitle('en'),
-                    'redeem_item',
-                    $item->id,
-                );
-
-                $ttl = $item->wallet_ttl_days
-                    ?? (int) Setting::get('loyalty.wallet_item_ttl_days', 30);
-
-                return CustomerRedeemWallet::create([
-                    'customer_id'         => $customer->id,
-                    'redeem_item_id'      => $item->id,
-                    'source'              => CustomerRedeemWallet::SOURCE_REDEEM,
-                    // A redeem item without a linked product can't be
-                    // priced in the cart, so it is a counter gift.
-                    'reward_type'         => $item->product_id
-                        ? CustomerRedeemWallet::TYPE_PRODUCT
-                        : CustomerRedeemWallet::TYPE_COUNTER,
-                    'points_spent'        => $item->points_cost,
-                    'status'              => CustomerRedeemWallet::STATUS_AVAILABLE,
-                    'expires_at'          => $ttl > 0 ? now()->addDays($ttl) : null,
-                    'title_snapshot_json' => $item->title_json,
-                ]);
-            });
+            return DB::transaction(fn () => $this->claimWithinTransaction($customer, $item, $storeId));
         } finally {
             $lock->release();
         }
+    }
+
+    /**
+     * The claim itself: check, take the points, create the wallet entry.
+     * The caller must hold an open transaction (the kiosk does this in the
+     * same one that creates the order).
+     *
+     * The wallet lock serialises one customer's claims and the item lock
+     * everybody's, so the caps are counted when nobody else can add to them.
+     *
+     * @throws \DomainException not claimable, or not enough points
+     */
+    public function claimWithinTransaction(Customer $customer, RedeemItem $item, ?int $storeId = null): CustomerRedeemWallet
+    {
+        $wallet = LoyaltyWallet::query()->where('customer_id', $customer->id)->lockForUpdate()->firstOrFail();
+        $item = RedeemItem::query()->whereKey($item->id)->lockForUpdate()->first();
+        if (! $item) {
+            throw new \DomainException('This reward is no longer available.');
+        }
+
+        $this->assertClaimable($customer, $item, $storeId);
+
+        // deductPoints throws DomainException on insufficient
+        // balance — we let that bubble up, the controller
+        // surfaces it to the client as 422.
+        $this->loyaltyRepo->deductPoints(
+            $wallet,
+            $item->points_cost,
+            'redeemed',
+            'Redeemed: ' . $item->getTitle('en'),
+            'redeem_item',
+            $item->id,
+        );
+
+        $ttl = $item->wallet_ttl_days
+            ?? (int) Setting::get('loyalty.wallet_item_ttl_days', 30);
+
+        return CustomerRedeemWallet::create([
+            'customer_id'         => $customer->id,
+            'redeem_item_id'      => $item->id,
+            'source'              => CustomerRedeemWallet::SOURCE_REDEEM,
+            // A redeem item without a linked product can't be
+            // priced in the cart, so it is a counter gift.
+            'reward_type'         => $item->product_id
+                ? CustomerRedeemWallet::TYPE_PRODUCT
+                : CustomerRedeemWallet::TYPE_COUNTER,
+            'points_spent'        => $item->points_cost,
+            'status'              => CustomerRedeemWallet::STATUS_AVAILABLE,
+            'expires_at'          => $ttl > 0 ? now()->addDays($ttl) : null,
+            'title_snapshot_json' => $item->title_json,
+        ]);
+    }
+
+    /**
+     * Active, sold at this branch and under every cap? The balance is not
+     * checked here.
+     *
+     * @throws \DomainException
+     */
+    public function assertClaimable(Customer $customer, RedeemItem $item, ?int $storeId = null): void
+    {
+        $item->loadMissing('stores');
+
+        if (! $item->is_active) {
+            throw new \DomainException('This reward is no longer available.');
+        }
+
+        // Per-branch eligibility check matches the AvailableAt scope.
+        if ($storeId !== null && $item->stores->isNotEmpty()
+            && ! $item->stores->contains('id', $storeId)) {
+            throw new \DomainException('This reward is not available at this branch.');
+        }
+
+        $this->enforceCaps($customer, $item);
     }
 
     /**

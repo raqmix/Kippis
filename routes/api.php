@@ -273,6 +273,10 @@ Route::middleware('api.locale')->group(function () {
         // Orders
         Route::post('/orders/checkout', [\App\Http\Controllers\Api\V1\Kiosk\KioskOrderController::class, 'checkout']);
 
+        // Member (KIP-51): the QR is a secret, so POST only, never in a URL
+        Route::post('/member/scan', [\App\Http\Controllers\Api\V1\Kiosk\KioskMemberController::class, 'scan']);
+        Route::post('/member/quote', [\App\Http\Controllers\Api\V1\Kiosk\KioskMemberController::class, 'quote']);
+
         // Payment Methods
         Route::get('/payment-methods', [\App\Http\Controllers\Api\V1\Kiosk\KioskPaymentMethodController::class, 'index']);
         Route::get('/payment-methods/{id}', [\App\Http\Controllers\Api\V1\Kiosk\KioskPaymentMethodController::class, 'show']);
