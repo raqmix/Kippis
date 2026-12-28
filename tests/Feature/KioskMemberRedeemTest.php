@@ -171,13 +171,14 @@ class KioskMemberRedeemTest extends TestCase
         $res = $this->scan()->assertOk();
 
         $this->assertSame(
-            ['first_name', 'points', 'redemption_enabled', 'points_to_egp_rate', 'max_points_per_order', 'gifts', 'has_last_order'],
+            ['first_name', 'points', 'redemption_enabled', 'points_to_egp_rate', 'max_points_per_order', 'gifts', 'has_last_order', 'last_order_id'],
             array_keys($res->json('data'))
         );
         $res->assertJsonPath('data.first_name', 'Testfirst')
             ->assertJsonPath('data.points', 1000)
             ->assertJsonPath('data.points_to_egp_rate', 10)
             ->assertJsonPath('data.has_last_order', false)
+            ->assertJsonPath('data.last_order_id', null)
             ->assertJsonPath('data.gifts.0.kind', 'wallet')
             ->assertJsonPath('data.gifts.0.id', $gift->id)
             ->assertJsonPath('data.gifts.0.product_ids', [$this->drink->id])
@@ -355,7 +356,7 @@ class KioskMemberRedeemTest extends TestCase
 
         $this->assertGreaterThan(0, $quote['points_to_earn']);
         $this->assertSame($quote['points_to_earn'], (int) LoyaltyTransaction::where('reference_type', 'order')->sum('points'));
-        $this->scan()->assertJsonPath('data.has_last_order', true);
+        $this->scan()->assertJsonPath('data.has_last_order', true)->assertJsonPath('data.last_order_id', Order::sole()->id);
     }
 
     public function test_free_item_takes_the_dearest_matching_line_up_to_max_value(): void

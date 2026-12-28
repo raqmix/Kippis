@@ -72,6 +72,12 @@ class KioskMemberService
     public function scan(LoyaltyWallet $wallet, Store $store): array
     {
         $customer = $wallet->customer;
+        $lastOrderId = Order::query()
+            ->where('customer_id', $customer->id)
+            ->where('store_id', $store->id)
+            ->where('status', 'completed')
+            ->latest()
+            ->value('id');
 
         return [
             'first_name' => (string) (preg_split('/\s+/u', trim((string) $customer->name))[0] ?? ''),
@@ -80,11 +86,9 @@ class KioskMemberService
             'points_to_egp_rate' => $this->rate(),
             'max_points_per_order' => $this->maxPerOrder(),
             'gifts' => $this->gifts($wallet, $store),
-            'has_last_order' => Order::query()
-                ->where('customer_id', $customer->id)
-                ->where('store_id', $store->id)
-                ->where('status', 'completed')
-                ->exists(),
+            'has_last_order' => $lastOrderId !== null,
+            // For POST /kiosk/reorder/confirm, so the kiosk needs no GET with the QR in it.
+            'last_order_id' => $lastOrderId,
         ];
     }
 
