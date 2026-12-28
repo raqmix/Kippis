@@ -65,6 +65,19 @@ class FoodicsClient
         return $clone;
     }
 
+    /**
+     * For an optional call inside a fail-fast sequence: it may use at most
+     * $seconds of what is left. A client without a deadline is unchanged.
+     */
+    public function withShareOfDeadline(float $seconds): static
+    {
+        if (! $this->failFast()) {
+            return $this;
+        }
+
+        return $this->withDeadline(min($seconds, $this->deadline - microtime(true)));
+    }
+
     private function failFast(): bool
     {
         return $this->deadline !== null;
