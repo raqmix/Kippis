@@ -52,10 +52,12 @@ class OrderObserver
             return;
         }
 
-        // Cancelled before completion: give the gift back (single use
-        // means "used on an order that went through").
-        if ($order->status === 'cancelled' && $oldStatus !== 'cancelled' && $oldStatus !== 'completed') {
+        // Cancelled or voided before completion: give the gift and the
+        // points back (single use means "used on an order that went through").
+        if (in_array($order->status, ['cancelled', 'voided'], true)
+            && ! in_array($oldStatus, ['cancelled', 'voided', 'completed'], true)) {
             $this->restoreWalletItem($order);
+            $this->returnSpentPoints($order);
             return;
         }
 
@@ -212,6 +214,19 @@ class OrderObserver
                 ]);
         } catch (\Throwable $e) {
             Log::error('Failed to restore wallet item on cancelled order', [
+                'order_id' => $order->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /** Isolated like the gift: a failure here must not block the cancel. */
+    private function returnSpentPoints(Order $order): void
+    {
+        try {
+            app(\App\Services\Loyalty\OrderPointsReturn::class)->returnFor($order);
+        } catch (\Throwable $e) {
+            Log::error('Failed to return points on cancelled order', [
                 'order_id' => $order->id,
                 'error' => $e->getMessage(),
             ]);
